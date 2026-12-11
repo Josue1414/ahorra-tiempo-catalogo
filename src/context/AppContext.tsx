@@ -12,6 +12,15 @@ interface AccountUser {
   plan: string;
 }
 
+export interface PromoPreviewResult {
+  valid: boolean;
+  code: string;
+  planCode: 'BASICO' | 'ESTANDAR' | 'PLUS' | null;
+  promoDays: number;
+  remainingUses: number;
+  note: string | null;
+}
+
 export interface PromotionalRegistration {
   email: string;
   password: string;
@@ -20,22 +29,13 @@ export interface PromotionalRegistration {
   pin: string;
   promoCode: string;
   planCode: 'BASICO' | 'ESTANDAR' | 'PLUS';
-  durationMonths: 1 | 3 | 6 | 12;
-}
-
-interface PromotionResponse {
-  registrationId: string;
-  status: 'trial_active' | 'failed';
-  promoDays: number | null;
-  expiresAt: string | null;
-  error?: string;
 }
 
 export interface RegistrationResult {
-  needsEmailConfirmation: boolean;
-  promoDays: number | null;
-  activationComplete: boolean;
-  activationMessage?: string;
+  storeId: string;
+  planCode: string;
+  promoDays: number;
+  expiresAt: string;
 }
 
 interface AppContextType {
@@ -45,6 +45,7 @@ interface AppContextType {
   authReady: boolean;
   loggedIn: boolean;
   login: (email: string, password: string) => Promise<void>;
+  previewPromoCode: (promoCode: string, product?: string) => Promise<PromoPreviewResult>;
   registerWithPromotion: (registration: PromotionalRegistration) => Promise<RegistrationResult>;
   logout: () => Promise<void>;
   user: AccountUser | null;
@@ -54,14 +55,10 @@ const AppContext = createContext<AppContextType | undefined>(undefined);
 
 let toastId = 0;
 
-const getAuthErrorMessage = (message: string, isSignup = false) => {
+const getAuthErrorMessage = (message: string) => {
   const normalizedMessage = message.toLowerCase();
   if (normalizedMessage.includes('invalid login credentials')) return 'El correo o la contraseña no son correctos.';
   if (normalizedMessage.includes('email not confirmed')) return 'Confirma tu correo antes de iniciar sesión.';
-  if (normalizedMessage.includes('user already registered')) return 'Ya existe una cuenta con ese correo. Inicia sesión.';
-  if (isSignup && (normalizedMessage.includes('database error saving new user') || normalizedMessage.includes('promo_code'))) {
-    return 'No se pudo crear la cuenta. Verifica que el código promocional sea válido y no se haya usado, y que la migración esté aplicada en Supabase.';
-  }
   return message;
 };
 
@@ -120,131 +117,60 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const login = async (email: string, password: string) => {
-    const { data, error } = await supabase.auth.signInWithPassword({
+    const { error } = await supabase.auth.signInWithPassword({
       email: email.trim().toLowerCase(),
       password
     });
     if (error) throw new Error(getAuthErrorMessage(error.message));
-
-    if (data.user.app_metadata.registration_status === 'trial_provisioning') {
-      const { data: activation, error: activationError } = await supabase.functions.invoke<PromotionResponse>(
-        'mitienda-register-promotion',
-        { body: { password } }
-      );
-
-      if (activationError) {
-        addToast(await getFunctionErrorMessage(activationError), 'warn');
-      } else if (activation?.status === 'trial_active') {
-        const { error: refreshError } = await supabase.auth.refreshSession();
-        if (refreshError) console.error('No se pudo actualizar la sesión después de activar MiTienda:', refreshError);
-      } else if (activation?.status === 'failed') {
-        addToast(activation.error ?? 'No se pudo terminar de activar MiTienda. Intenta de nuevo.', 'warn');
-      }
-    }
-
     addToast('Sesión iniciada correctamente', 'success');
   };
 
-  const registerWithPromotion = async (registration: PromotionalRegistration): Promise<RegistrationResult> => {
-    const input = {
-      promoCode: registration.promoCode.trim().toUpperCase(),
-      fullName: registration.fullName.trim(),
-      storeName: registration.storeName.trim(),
-      pinHash: btoa(registration.pin),
-      planCode: registration.planCode,
-      durationMonths: registration.durationMonths
-    };
-
-    if (session) {
-      const { data, error } = await supabase.functions.invoke<PromotionResponse>(
-        'mitienda-register-promotion',
-        { body: { password: registration.password, registration: input } }
-      );
-      if (error) throw new Error(await getFunctionErrorMessage(error));
-      if (!data) throw new Error('El servicio no devolvió el resultado del código promocional.');
-      if (data.status === 'trial_active') {
-        const { error: refreshError } = await supabase.auth.refreshSession();
-        if (refreshError) console.error('No se pudo actualizar la sesión después de activar MiTienda:', refreshError);
-      }
-      return {
-        needsEmailConfirmation: false,
-        promoDays: data.promoDays,
-        activationComplete: data.status === 'trial_active',
-        activationMessage: data.error
-      };
-    }
-
-    const { data, error } = await supabase.auth.signUp({
-      email: registration.email.trim().toLowerCase(),
-      password: registration.password,
-      options: {
-        data: {
-          full_name: registration.fullName.trim(),
-          store_name: registration.storeName.trim(),
-          promo_code: input.promoCode,
-          pin_hash: input.pinHash,
-          product_id: 'stockia',
-          plan_code: registration.planCode,
-          duration_months: registration.durationMonths
-        }
+  const previewPromoCode = async (promoCode: string, product = 'STOCKIA'): Promise<PromoPreviewResult> => {
+    const { data, error } = await supabase.functions.invoke<PromoPreviewResult>('mitienda-register-promotion', {
+      body: {
+        action: 'preview',
+        promoCode: promoCode.trim().toUpperCase(),
+        product
       }
     });
-    if (error) throw new Error(getAuthErrorMessage(error.message, true));
-    if (!data.user) throw new Error('Supabase no devolvió los datos de la cuenta recién creada.');
+    if (error) throw new Error(await getFunctionErrorMessage(error));
+    if (!data?.valid) throw new Error('El codigo promocional no es valido.');
+    return data;
+  };
 
-    const promoDays = Number(data.user.app_metadata.promo_days);
-    if (!Number.isInteger(promoDays) || promoDays < 1 || promoDays > 90) {
-      throw new Error('La cuenta se creó, pero Supabase no devolvió la duración de la promoción.');
+  const registerWithPromotion = async (registration: PromotionalRegistration): Promise<RegistrationResult> => {
+    const { data, error } = await supabase.functions.invoke<RegistrationResult>('mitienda-register-promotion', {
+      body: {
+        action: 'activate',
+        email: registration.email.trim().toLowerCase(),
+        password: registration.password,
+        fullName: registration.fullName.trim(),
+        storeName: registration.storeName.trim(),
+        pin: registration.pin.trim().toUpperCase(),
+        promoCode: registration.promoCode.trim().toUpperCase(),
+        planCode: registration.planCode
+      }
+    });
+    if (error) throw new Error(await getFunctionErrorMessage(error));
+    if (!data?.storeId || !data.planCode || !data.promoDays || !data.expiresAt) {
+      throw new Error('No se pudo confirmar la activacion de MiTienda.');
     }
 
-    if (!data.session) {
-      addToast('Cuenta creada. Confirma tu correo; al iniciar sesión se activará MiTienda.', 'success');
-      return { needsEmailConfirmation: true, promoDays, activationComplete: false };
+    if (!session) {
+      const { error: signInError } = await supabase.auth.signInWithPassword({
+        email: registration.email.trim().toLowerCase(),
+        password: registration.password
+      });
+      if (signInError) {
+        console.error('La tienda se creo, pero no se pudo iniciar sesion:', signInError.message);
+        addToast('MiTienda se activo, pero no se pudo iniciar sesion automaticamente. Inicia sesion para continuar.', 'warn');
+      }
+    } else {
+      const { error: refreshError } = await supabase.auth.refreshSession();
+      if (refreshError) console.error('No se pudo actualizar la sesion despues de activar MiTienda:', refreshError);
     }
-
-    const registrationId = data.user.app_metadata.pending_registration_id;
-    if (typeof registrationId !== 'string') {
-      addToast('La cuenta se creó, pero falta la solicitud de activación. Contacta soporte.', 'warn');
-      return {
-        needsEmailConfirmation: false,
-        promoDays,
-        activationComplete: false,
-        activationMessage: 'La cuenta se creó, pero no se encontró la solicitud de activación.'
-      };
-    }
-
-    const { data: activation, error: activationError } = await supabase.functions.invoke<PromotionResponse>(
-      'mitienda-register-promotion',
-      { body: { password: registration.password, registrationId } }
-    );
-
-    if (activationError) {
-      const activationMessage = await getFunctionErrorMessage(activationError);
-      addToast('La cuenta se creó, pero falta terminar la activación de MiTienda.', 'warn');
-      return { needsEmailConfirmation: false, promoDays, activationComplete: false, activationMessage };
-    }
-    if (!activation) {
-      return {
-        needsEmailConfirmation: false,
-        promoDays,
-        activationComplete: false,
-        activationMessage: 'La cuenta se creó, pero el servicio no confirmó la activación.'
-      };
-    }
-    if (activation.status === 'failed') {
-      addToast('La cuenta se creó, pero falta terminar la activación de MiTienda.', 'warn');
-      return {
-        needsEmailConfirmation: false,
-        promoDays: activation.promoDays ?? promoDays,
-        activationComplete: false,
-        activationMessage: activation.error
-      };
-    }
-
-    const { error: refreshError } = await supabase.auth.refreshSession();
-    if (refreshError) console.error('No se pudo actualizar la sesión después de activar MiTienda:', refreshError);
-    addToast('Cuenta y prueba gratuita de MiTienda activadas.', 'success');
-    return { needsEmailConfirmation: false, promoDays: activation.promoDays ?? promoDays, activationComplete: true };
+    addToast(`MiTienda activada con ${data.promoDays} dias de prueba.`, 'success');
+    return data;
   };
 
   const logout = async () => {
@@ -281,7 +207,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toasts, addToast, removeToast,
       authReady,
       loggedIn: Boolean(session),
-      login, registerWithPromotion, logout,
+      login, previewPromoCode, registerWithPromotion, logout,
       user
     }}>
       {children}
