@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { ic } from '../../../../utils/icons';
 import { useAppContext, type PromoPreviewResult } from '../../../../context/AppContext';
 import { loadMitiendaDashboard, type MitiendaStoreMetrics } from '../../../../lib/mitiendaDashboard';
@@ -46,6 +46,7 @@ export default function FormularioSuscripcion({
   alCambiarPlan
 }: FormularioSuscripcionProps) {
   const { loggedIn, user, login, logout, previewPromoCode, registerWithPromotion } = useAppContext();
+  const navigate = useNavigate();
 
   const [planListOpen, setPlanListOpen] = useState(false);
   const [storesSectionOpen, setStoresSectionOpen] = useState(false);
@@ -74,7 +75,6 @@ export default function FormularioSuscripcion({
   const [showPassword, setShowPassword] = useState(false);
   const [showPasswordConfirmation, setShowPasswordConfirmation] = useState(false);
   const [formError, setFormError] = useState('');
-  const [activationSuccess, setActivationSuccess] = useState<{ days: number; expiresAt: string } | null>(null);
   const [isRegistering, setIsRegistering] = useState(false);
 
   const [form, setForm] = useState({
@@ -217,7 +217,7 @@ export default function FormularioSuscripcion({
           planToActivate = promoPreview.planCode;
         }
 
-        const result = await registerWithPromotion({
+        await registerWithPromotion({
           email: form.email,
           password: form.password,
           fullName: form.username,
@@ -227,10 +227,9 @@ export default function FormularioSuscripcion({
           planCode: planToActivate
         });
 
-        setActivationSuccess({ days: result.promoDays, expiresAt: result.expiresAt });
         setForm((current) => ({ ...current, storeName: '', pin: '', password: '', passwordConfirmation: '' }));
         setPromoCode('');
-        await fetchUserStores();
+        navigate('/cuenta', { replace: true });
       } catch (error) {
         setFormError(error instanceof Error ? error.message : 'No se pudo activar la tienda con el código.');
       } finally {
@@ -466,7 +465,6 @@ export default function FormularioSuscripcion({
                 setPromoPreview(null);
                 setPromoError('');
                 setFormError('');
-                setActivationSuccess(null);
               }}
             />
             Tengo un código promocional
@@ -663,17 +661,6 @@ export default function FormularioSuscripcion({
         </section>
 
         {formError && <p role="alert" style={{ color: '#b42318', fontSize: '14px' }}>{formError}</p>}
-
-        {activationSuccess && (
-          <div role="status" style={{ borderRadius: '12px', padding: '16px', background: 'rgba(11,122,80,0.12)', color: 'var(--ok)', fontSize: '14px' }}>
-            <strong>¡Tu tienda quedó activada!</strong> Tienes {activationSuccess.days} días de acceso gratuito (vence el {new Date(activationSuccess.expiresAt).toLocaleDateString('es-MX')}).
-            <div style={{ marginTop: '10px' }}>
-              <Link to="/cuenta/producto/stockia" style={{ fontWeight: 700, textDecoration: 'underline' }}>
-                Ir a ver mis tiendas →
-              </Link>
-            </div>
-          </div>
-        )}
 
         <button
           type="submit"

@@ -84,7 +84,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const addToast = (msg: string, type: ToastType = 'info') => {
     const id = ++toastId;
     setToasts(previous => [...previous, { id, msg, type }]);
-    setTimeout(() => removeToast(id), 2800);
+    setTimeout(() => removeToast(id), type === 'success' ? 3500 : 2800);
   };
 
   useEffect(() => {
@@ -169,7 +169,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const { error: refreshError } = await supabase.auth.refreshSession();
       if (refreshError) console.error('No se pudo actualizar la sesion despues de activar MiTienda:', refreshError);
     }
-    addToast(`MiTienda activada con ${data.promoDays} dias de prueba.`, 'success');
+    addToast(`MiTienda activada con ${data.promoDays} días de prueba.`, 'success');
     return data;
   };
 

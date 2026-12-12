@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAppContext } from '../context/AppContext';
 import { Badge, Button } from '../components/UI';
@@ -21,6 +21,10 @@ export const Account = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   useReveal();
+
+  useLayoutEffect(() => {
+    window.scrollTo(0, 0);
+  }, []);
 
   useEffect(() => {
     if (authReady && !loggedIn) {
@@ -81,7 +85,7 @@ export const Account = () => {
   ] as const;
 
   return (
-    <div className="container" style={{ paddingTop: 40, paddingBottom: 80 }}>
+    <div className="container account-view-transition" style={{ paddingTop: 40, paddingBottom: 80 }}>
       <div className="flex flex-wrap items-start justify-between gap-6" style={{ marginBottom: 40 }}>
         <div>
           <Link to="/" style={{ color: 'var(--mut)', display: 'inline-flex', alignItems: 'center', gap: 8, marginBottom: 24 }}>

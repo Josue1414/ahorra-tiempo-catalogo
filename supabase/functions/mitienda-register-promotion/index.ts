@@ -37,11 +37,6 @@ function cifrarPinCompatible(pin: string, clave: string): string {
   return btoa(resultado);
 }
 
-async function hashPromoCode(promoCode: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(promoCode));
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-}
-
 Deno.serve(async (request) => {
   if (request.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
   if (request.method !== 'POST') return jsonResponse(405, { error: 'Metodo no permitido.' });
@@ -88,13 +83,12 @@ Deno.serve(async (request) => {
   const product = typeof body.product === 'string' ? body.product.trim().toUpperCase() : 'STOCKIA';
 
   if (!promoCode) return jsonResponse(400, { error: 'Escribe un codigo promocional.' });
-  const promoCodeHash = await hashPromoCode(promoCode);
 
   if (action === 'preview') {
     const { data: codeRow, error: codeError } = await masterAdmin
       .from('codigos_promocionales_saas')
       .select('id, plan_codigo, dias_prueba, max_usos, usos_actuales, activo, expires_at, nota')
-      .eq('code_hash', promoCodeHash)
+      .eq('codigo', promoCode)
       .eq('producto', product)
       .maybeSingle();
 
@@ -163,7 +157,7 @@ Deno.serve(async (request) => {
     const { data: precheck } = await masterAdmin
       .from('codigos_promocionales_saas')
       .select('id, plan_codigo, activo, expires_at, usos_actuales, max_usos')
-      .eq('code_hash', promoCodeHash)
+      .eq('codigo', promoCode)
       .eq('producto', 'STOCKIA')
       .maybeSingle();
 

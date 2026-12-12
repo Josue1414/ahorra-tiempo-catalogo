@@ -118,6 +118,21 @@ src/
   index.css
   main.tsx
   vite-env.d.ts
+supabase/
+  .temp/
+    cli-latest
+    linked-project.json
+  functions/
+    mitienda-dashboard/
+      index.ts
+    mitienda-register-promotion/
+      index.ts
+  migrations/
+    20260705000000_signup_codes.sql
+    20261112200000_promotional_trial_registration.sql
+    20261211100000_promotional_codes_catalog.sql
+  mitienda-migrations/
+    20261112200000_idempotent_catalog_provisioning.sql
 .gitignore
 eslint.config.js
 index.html
@@ -1184,6 +1199,1223 @@ ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
     </HashRouter>
   </React.StrictMode>
 );
+</file>
+
+<file path="supabase/.temp/cli-latest">
+v3.6.0
+</file>
+
+<file path="supabase/.temp/linked-project.json">
+{"ref":"aoiljcthdmhwvkbjrbxb","name":"AhorraTiempo-Catalogo","organization_id":"qkbwwsaecubmdloctebc","organization_slug":"qkbwwsaecubmdloctebc"}
+</file>
+
+<file path="supabase/functions/mitienda-dashboard/index.ts">
+import { createClient } from 'npm:@supabase/supabase-js@2';
+
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS'
+};
+
+interface SubscriptionRow {
+  id: string;
+  tienda_remota_id: string | null;
+  nombre_tienda: string | null;
+  plan_codigo: string;
+  meses_contratados: number;
+  metodo_pago: string;
+  estado: string;
+  es_prueba_gratis: boolean;
+  fecha_vencimiento: string;
+  created_at: string;
+}
+
+interface RemoteStoreRow {
+  id: string;
+  nombre: string;
+  plan_id: string | null;
+  fecha_vencimiento: string;
+  bloqueado: boolean;
+  es_prueba_gratis: boolean;
+  max_dispositivos: number;
+}
+
+interface MemberRow {
+  tienda_id: string;
+  usuario_id: string;
+  rol: string;
+  nombre: string;
+  activo: boolean;
+  created_at: string;
+}
+
+interface PaymentRow {
+  suscripcion_id: string;
+  concepto: string;
+  meses_pagados: number;
+  monto_pagado: number;
+  metodo: string;
+  estado: string;
+  created_at: string;
+}
+
+function jsonResponse(status: number, body: unknown) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+  });
+}
+
+Deno.serve(async request => {
+  if (request.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
+  if (request.method !== 'POST') return jsonResponse(405, { error: 'Método no permitido.' });
+
+  const masterUrl = Deno.env.get('SUPABASE_URL');
+  const masterAnonKey = Deno.env.get('SUPABASE_ANON_KEY');
+  const masterServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+  const tiendaUrl = Deno.env.get('STOCKIA_SUPABASE_URL') ?? Deno.env.get('MITIENDA_SUPABASE_URL');
+  const tiendaServiceKey = Deno.env.get('STOCKIA_SERVICE_ROLE_KEY') ?? Deno.env.get('MITIENDA_SERVICE_ROLE_KEY');
+
+  if (!masterUrl || !masterAnonKey || !masterServiceKey) {
+    console.error('Falta configurar el entorno Supabase Master para mitienda-dashboard.');
+    return jsonResponse(500, { error: 'El servicio de métricas no está configurado.' });
+  }
+
+  const authorization = request.headers.get('Authorization');
+  if (!authorization) return jsonResponse(401, { error: 'Inicia sesión para consultar tus métricas.' });
+
+  const masterUserClient = createClient(masterUrl, masterAnonKey, {
+    global: { headers: { Authorization: authorization } },
+    auth: { persistSession: false, autoRefreshToken: false }
+  });
+  const { data: userData, error: userError } = await masterUserClient.auth.getUser();
+  if (userError || !userData.user) {
+    return jsonResponse(401, { error: 'La sesión no es válida. Inicia sesión de nuevo.' });
+  }
+
+  const masterAdmin = createClient(masterUrl, masterServiceKey, {
+    auth: { persistSession: false, autoRefreshToken: false }
+  });
+  const { data: subscriptionData, error: subscriptionError } = await masterAdmin
+    .from('suscripciones_clientes')
+    .select('id, tienda_remota_id, nombre_tienda, plan_codigo, meses_contratados, metodo_pago, estado, es_prueba_gratis, fecha_vencimiento, created_at')
+    .eq('user_id', userData.user.id)
+    .eq('producto', 'STOCKIA')
+    .order('created_at', { ascending: false });
+
+  if (subscriptionError) {
+    console.error('No se pudieron consultar las suscripciones Master:', subscriptionError.message);
+    return jsonResponse(502, { error: 'No se pudieron consultar tus suscripciones.' });
+  }
+
+  const subscriptions = (subscriptionData ?? []) as SubscriptionRow[];
+  const subscriptionIds = subscriptions.map(subscription => subscription.id);
+  const storeIds = subscriptions
+    .map(subscription => subscription.tienda_remota_id)
+    .filter((storeId): storeId is string => Boolean(storeId));
+
+  if (subscriptions.length === 0) {
+    return jsonResponse(200, {
+      stores: [],
+      payments: [],
+      accountEmail: userData.user.email ?? ''
+    });
+  }
+
+  if (!tiendaUrl || !tiendaServiceKey) {
+    console.error('Falta configurar el acceso servidor a MiTienda para mitienda-dashboard.');
+    return jsonResponse(500, { error: 'El acceso a las métricas de MiTienda no está configurado.' });
+  }
+
+  if (storeIds.length === 0) {
+    return jsonResponse(200, {
+      stores: [],
+      payments: [],
+      accountEmail: userData.user.email ?? '',
+      warning: 'Las suscripciones aún no tienen tiendas MiTienda vinculadas.'
+    });
+  }
+
+  const tiendaAdmin = createClient(tiendaUrl, tiendaServiceKey, {
+    auth: { persistSession: false, autoRefreshToken: false }
+  });
+  const [storesResult, membersResult, paymentsResult] = await Promise.all([
+    tiendaAdmin
+      .from('tiendas')
+      .select('id, nombre, plan_id, fecha_vencimiento, bloqueado, es_prueba_gratis, max_dispositivos')
+      .in('id', storeIds),
+    tiendaAdmin
+      .from('miembros_tienda')
+      .select('tienda_id, usuario_id, rol, nombre, activo, created_at')
+      .in('tienda_id', storeIds)
+      .order('created_at', { ascending: true }),
+    masterAdmin
+      .from('pagos_clientes')
+      .select('suscripcion_id, concepto, meses_pagados, monto_pagado, metodo, estado, created_at')
+      .in('suscripcion_id', subscriptionIds)
+      .order('created_at', { ascending: false })
+      .limit(30)
+  ]);
+
+  if (storesResult.error || membersResult.error) {
+    const message = storesResult.error?.message ?? membersResult.error?.message;
+    console.error('No se pudieron consultar las tiendas o sus miembros en MiTienda:', message);
+    return jsonResponse(502, { error: 'No se pudieron cargar las tiendas y sus usuarios.' });
+  }
+  if (paymentsResult.error) {
+    console.error('No se pudieron consultar los pagos Master:', paymentsResult.error.message);
+    return jsonResponse(502, { error: 'No se pudo cargar el historial de pagos.' });
+  }
+
+  const stores = (storesResult.data ?? []) as RemoteStoreRow[];
+  const members = (membersResult.data ?? []) as MemberRow[];
+  const payments = (paymentsResult.data ?? []) as PaymentRow[];
+  const storeById = new Map(stores.map(store => [store.id, store]));
+
+  return jsonResponse(200, {
+    accountEmail: userData.user.email ?? '',
+    stores: subscriptions.map(subscription => {
+      const store = subscription.tienda_remota_id
+        ? storeById.get(subscription.tienda_remota_id) ?? null
+        : null;
+      const team = members
+        .filter(member => member.tienda_id === subscription.tienda_remota_id)
+        .map(member => ({
+          userId: member.usuario_id,
+          name: member.nombre,
+          role: member.rol,
+          active: member.activo,
+          createdAt: member.created_at
+        }));
+
+      return {
+        subscriptionId: subscription.id,
+        storeId: subscription.tienda_remota_id,
+        name: store?.nombre ?? subscription.nombre_tienda ?? 'Tienda sin nombre',
+        plan: subscription.plan_codigo,
+        months: subscription.meses_contratados,
+        paymentMethod: subscription.metodo_pago,
+        status: subscription.estado,
+        isFreeTrial: subscription.es_prueba_gratis || store?.es_prueba_gratis === true,
+        expiresAt: store?.fecha_vencimiento ?? subscription.fecha_vencimiento,
+        blocked: store?.bloqueado ?? false,
+        maxDevices: store?.max_dispositivos ?? null,
+        team,
+        activeTeamCount: team.filter(member => member.active).length,
+        ownerName: team.find(member => member.role === 'DUENO' && member.active)?.name ?? null
+      };
+    }),
+    payments
+  });
+});
+</file>
+
+<file path="supabase/functions/mitienda-register-promotion/index.ts">
+import { createClient } from 'npm:@supabase/supabase-js@2';
+
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+
+interface ReservedPromo {
+  uso_id: string;
+  codigo_id: string;
+  plan_efectivo: string;
+  dias_prueba: number;
+}
+
+interface ProvisionedStore {
+  tienda_id: string;
+  fecha_vencimiento: string;
+  dia_corte_ancla: number;
+}
+
+function jsonResponse(status: number, body: unknown) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
+}
+
+function cifrarPinCompatible(pin: string, clave: string): string {
+  if (!clave || [...clave].some((c) => c.charCodeAt(0) > 255)) {
+    throw new Error('STOCKIA_PIN_XOR_SECRET no esta configurado correctamente en el servidor.');
+  }
+  let resultado = '';
+  for (let i = 0; i < pin.length; i += 1) {
+    resultado += String.fromCharCode(pin.charCodeAt(i) ^ clave.charCodeAt(i % clave.length));
+  }
+  return btoa(resultado);
+}
+
+async function hashPromoCode(promoCode: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(promoCode));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+Deno.serve(async (request) => {
+  if (request.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
+  if (request.method !== 'POST') return jsonResponse(405, { error: 'Metodo no permitido.' });
+
+  const masterUrl = Deno.env.get('SUPABASE_URL');
+  const masterAnonKey = Deno.env.get('SUPABASE_ANON_KEY');
+  const masterServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+  const tiendaUrl = Deno.env.get('STOCKIA_SUPABASE_URL') ?? Deno.env.get('MITIENDA_SUPABASE_URL');
+  const tiendaServiceKey = Deno.env.get('STOCKIA_SERVICE_ROLE_KEY') ?? Deno.env.get('MITIENDA_SERVICE_ROLE_KEY');
+  const tiendaAnonKey = Deno.env.get('STOCKIA_SUPABASE_ANON_KEY') ?? Deno.env.get('MITIENDA_SUPABASE_ANON_KEY');
+  const pinSecret = Deno.env.get('STOCKIA_PIN_XOR_SECRET');
+
+  if (!masterUrl || !masterAnonKey || !masterServiceKey || !tiendaUrl || !tiendaServiceKey || !pinSecret) {
+    console.error('Faltan secretos en Edge Function mitienda-register-promotion.');
+    return jsonResponse(500, { error: 'El servicio de activacion promocional no esta configurado en el servidor.' });
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = await request.json() as Record<string, unknown>;
+  } catch {
+    return jsonResponse(400, { error: 'Solicitud invalida.' });
+  }
+
+  const masterAdmin = createClient(masterUrl, masterServiceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+
+  let authenticatedUser: { id: string; email: string } | null = null;
+  const authorization = request.headers.get('Authorization');
+  if (authorization) {
+    const userClient = createClient(masterUrl, masterAnonKey, {
+      global: { headers: { Authorization: authorization } },
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    const { data: userData } = await userClient.auth.getUser();
+    if (userData.user?.email) {
+      authenticatedUser = { id: userData.user.id, email: userData.user.email.toLowerCase() };
+    }
+  }
+
+  const action = typeof body.action === 'string' ? body.action : 'activate';
+  const promoCode = typeof body.promoCode === 'string' ? body.promoCode.trim().toUpperCase() : '';
+  const product = typeof body.product === 'string' ? body.product.trim().toUpperCase() : 'STOCKIA';
+
+  if (!promoCode) return jsonResponse(400, { error: 'Escribe un codigo promocional.' });
+  const promoCodeHash = await hashPromoCode(promoCode);
+
+  if (action === 'preview') {
+    const { data: codeRow, error: codeError } = await masterAdmin
+      .from('codigos_promocionales_saas')
+      .select('id, plan_codigo, dias_prueba, max_usos, usos_actuales, activo, expires_at, nota')
+      .eq('code_hash', promoCodeHash)
+      .eq('producto', product)
+      .maybeSingle();
+
+    if (codeError) return jsonResponse(502, { error: 'No se pudo validar el codigo.' });
+    if (!codeRow) return jsonResponse(404, { error: 'El codigo promocional no existe para este producto.' });
+    if (!codeRow.activo) return jsonResponse(400, { error: 'Este codigo promocional esta desactivado.' });
+    if (codeRow.expires_at && new Date(codeRow.expires_at).getTime() <= Date.now()) {
+      return jsonResponse(400, { error: 'Este codigo promocional ya expiro.' });
+    }
+    if (codeRow.usos_actuales >= codeRow.max_usos) {
+      return jsonResponse(400, { error: 'Este codigo promocional ya alcanzo su limite de usos.' });
+    }
+
+    if (authenticatedUser) {
+      const { data: alreadyUsed } = await masterAdmin
+        .from('codigos_promocionales_usos')
+        .select('id')
+        .eq('codigo_id', codeRow.id)
+        .eq('user_id', authenticatedUser.id)
+        .maybeSingle();
+      if (alreadyUsed) return jsonResponse(409, { error: 'Ya utilizaste este codigo promocional en tu cuenta.' });
+    }
+
+    return jsonResponse(200, {
+      valid: true,
+      code: promoCode,
+      planCode: codeRow.plan_codigo,
+      promoDays: codeRow.dias_prueba,
+      remainingUses: codeRow.max_usos - codeRow.usos_actuales,
+      note: codeRow.nota || null,
+    });
+  }
+
+  const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
+  const storeName = typeof body.storeName === 'string' ? body.storeName.trim() : '';
+  const pin = typeof body.pin === 'string' ? body.pin.trim().toUpperCase() : '';
+  const selectedPlan = typeof body.planCode === 'string' ? body.planCode.trim().toUpperCase() : '';
+  const inputEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+
+  if (fullName.length < 2 || fullName.length > 120 || storeName.length < 2 || storeName.length > 120) {
+    return jsonResponse(400, { error: 'Completa el nombre del dueno y el nombre de tu tienda.' });
+  }
+  if (!/^[A-Z]{2}\d{4}$/.test(pin)) {
+    return jsonResponse(400, { error: 'El PIN debe tener 2 letras seguidas de 4 numeros (ej. AB1234).' });
+  }
+
+  let pinHash: string;
+  try {
+    pinHash = cifrarPinCompatible(pin, pinSecret);
+  } catch (err) {
+    return jsonResponse(500, { error: err instanceof Error ? err.message : 'Error al cifrar PIN.' });
+  }
+
+  let masterUserId = authenticatedUser?.id ?? null;
+  let customerEmail = authenticatedUser?.email ?? inputEmail;
+  let createdMasterUser = false;
+  let reservedUsoId: string | null = null;
+
+  const cleanupOnFailure = async () => {
+    if (reservedUsoId) await masterAdmin.rpc('liberar_uso_codigo_promocional', { p_uso_id: reservedUsoId });
+    if (createdMasterUser && masterUserId) await masterAdmin.auth.admin.deleteUser(masterUserId);
+  };
+
+  try {
+    const { data: precheck } = await masterAdmin
+      .from('codigos_promocionales_saas')
+      .select('id, plan_codigo, activo, expires_at, usos_actuales, max_usos')
+      .eq('code_hash', promoCodeHash)
+      .eq('producto', 'STOCKIA')
+      .maybeSingle();
+
+    if (!precheck || !precheck.activo) return jsonResponse(400, { error: 'El codigo promocional no es valido o esta desactivado.' });
+    if (precheck.expires_at && new Date(precheck.expires_at).getTime() <= Date.now()) {
+      return jsonResponse(400, { error: 'El codigo promocional ya expiro.' });
+    }
+    if (precheck.usos_actuales >= precheck.max_usos) {
+      return jsonResponse(400, { error: 'El codigo promocional ya alcanzo su limite de usos.' });
+    }
+
+    if (!masterUserId) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
+        return jsonResponse(400, { error: 'Escribe un correo electronico valido.' });
+      }
+      if (!/^(?=.*[A-Z])(?=.*[^A-Za-z0-9]).{8,128}$/.test(password)) {
+        return jsonResponse(400, { error: 'La contraseña debe tener al menos 8 caracteres, una mayuscula y un caracter especial.' });
+      }
+
+      const { data: created, error: createError } = await masterAdmin.auth.admin.createUser({
+        email: customerEmail,
+        password,
+        email_confirm: true,
+        user_metadata: { full_name: fullName },
+      });
+      if (createError || !created.user) {
+        const msg = (createError?.message ?? '').toLowerCase();
+        if (msg.includes('already') || msg.includes('registered') || msg.includes('exists')) {
+          return jsonResponse(409, { error: 'Ya existe una cuenta con este correo. Inicia sesion para activar tu nueva tienda.' });
+        }
+        return jsonResponse(400, { error: createError?.message ?? 'No se pudo crear la cuenta.' });
+      }
+      masterUserId = created.user.id;
+      createdMasterUser = true;
+    }
+
+    const { data: reservedData, error: reserveError } = await masterAdmin.rpc('reservar_codigo_promocional', {
+      p_codigo: promoCode,
+      p_producto: 'STOCKIA',
+      p_plan_elegido: selectedPlan,
+      p_user_id: masterUserId,
+      p_email: customerEmail,
+    });
+    const reserved = Array.isArray(reservedData) ? reservedData[0] as ReservedPromo | undefined : undefined;
+    if (reserveError || !reserved) {
+      await cleanupOnFailure();
+      return jsonResponse(400, { error: reserveError?.message ?? 'No se pudo aplicar el codigo promocional.' });
+    }
+    reservedUsoId = reserved.uso_id;
+
+    const tiendaAdmin = createClient(tiendaUrl, tiendaServiceKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    let remoteUserId: string | null = null;
+
+    const { data: linkedSub } = await masterAdmin
+      .from('suscripciones_clientes')
+      .select('remote_user_id')
+      .eq('user_id', masterUserId)
+      .eq('producto', 'STOCKIA')
+      .not('remote_user_id', 'is', null)
+      .limit(1)
+      .maybeSingle();
+    remoteUserId = linkedSub?.remote_user_id ?? null;
+
+    if (!remoteUserId) {
+      const { data: existingOwner } = await tiendaAdmin
+        .from('miembros_tienda')
+        .select('usuario_id')
+        .eq('correo_recuperacion', customerEmail)
+        .eq('rol', 'DUENO')
+        .limit(1)
+        .maybeSingle();
+      remoteUserId = existingOwner?.usuario_id ?? null;
+    }
+
+    if (!remoteUserId) {
+      if (password.length < 8) {
+        await cleanupOnFailure();
+        return jsonResponse(400, { error: 'Escribe tu contraseña de cuenta para vincular tu acceso a MiTienda.' });
+      }
+      const { data: createdRemote, error: createRemoteErr } = await tiendaAdmin.auth.admin.createUser({
+        email: customerEmail,
+        password,
+        email_confirm: true,
+        user_metadata: { full_name: fullName },
+      });
+      remoteUserId = createdRemote?.user?.id ?? null;
+
+      if (!remoteUserId && tiendaAnonKey) {
+        const tiendaAuth = createClient(tiendaUrl, tiendaAnonKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const { data: signInData } = await tiendaAuth.auth.signInWithPassword({ email: customerEmail, password });
+        remoteUserId = signInData.user?.id ?? null;
+      }
+      if (!remoteUserId) {
+        await cleanupOnFailure();
+        return jsonResponse(409, { error: createRemoteErr?.message ?? 'No se pudo vincular tu usuario en MiTienda.' });
+      }
+    }
+
+    const { data: provisionData, error: provisionError } = await tiendaAdmin.rpc(
+      'puente_provisionar_tienda_catalogo',
+      {
+        p_registro_catalogo_id: reserved.uso_id,
+        p_usuario_id: remoteUserId,
+        p_email_dueno: customerEmail,
+        p_nombre_dueno: fullName,
+        p_nombre_tienda: storeName,
+        p_pin_hash: pinHash,
+        p_plan_id: reserved.plan_efectivo,
+        p_dias_prueba_gratis: reserved.dias_prueba,
+      },
+    );
+    const provisioned = Array.isArray(provisionData) ? provisionData[0] as ProvisionedStore | undefined : undefined;
+    if (provisionError || !provisioned?.tienda_id) {
+      await cleanupOnFailure();
+      return jsonResponse(502, { error: provisionError?.message ?? 'No se pudo crear la tienda en MiTienda.' });
+    }
+
+    const { error: subError } = await masterAdmin
+      .from('suscripciones_clientes')
+      .upsert({
+        user_id: masterUserId,
+        remote_user_id: remoteUserId,
+        email_cliente: customerEmail,
+        nombre_tienda: storeName,
+        producto: 'STOCKIA',
+        tienda_remota_id: provisioned.tienda_id,
+        plan_codigo: reserved.plan_efectivo,
+        meses_contratados: 0,
+        dia_corte_ancla: provisioned.dia_corte_ancla,
+        metodo_pago: 'PRUEBA_GRATIS',
+        estado: 'PRUEBA_GRATIS',
+        es_prueba_gratis: true,
+        fecha_vencimiento: provisioned.fecha_vencimiento,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: 'producto,tienda_remota_id' });
+
+    if (subError) {
+      console.error('Error al registrar suscripcion en Master:', subError.message);
+      return jsonResponse(502, { error: 'La tienda se creo en MiTienda, pero fallo el registro en Master.' });
+    }
+
+    await masterAdmin
+      .from('codigos_promocionales_usos')
+      .update({ estado: 'ACTIVADO', tienda_remota_id: provisioned.tienda_id })
+      .eq('id', reserved.uso_id);
+
+    return jsonResponse(200, {
+      status: 'trial_active',
+      storeId: provisioned.tienda_id,
+      planCode: reserved.plan_efectivo,
+      promoDays: reserved.dias_prueba,
+      expiresAt: provisioned.fecha_vencimiento,
+    });
+  } catch (error) {
+    await cleanupOnFailure();
+    console.error('Error en mitienda-register-promotion:', error);
+    return jsonResponse(502, { error: 'Ocurrio un error al activar la tienda con el codigo promocional.' });
+  }
+});
+</file>
+
+<file path="supabase/migrations/20260705000000_signup_codes.sql">
+create schema if not exists extensions;
+create extension if not exists pgcrypto with schema extensions;
+
+create table public.signup_codes (
+  code_hash text primary key check (code_hash ~ '^[0-9a-f]{64}$'),
+  created_at timestamptz not null default pg_catalog.now(),
+  used_at timestamptz,
+  used_by uuid references auth.users(id) on delete set null deferrable initially deferred,
+  constraint signup_codes_used_by_requires_used_at check (used_by is null or used_at is not null)
+);
+
+create table public.subscription_registrations (
+  user_id uuid primary key references auth.users(id) on delete cascade deferrable initially deferred,
+  product_id text not null check (product_id = 'stockia'),
+  plan_code text not null check (plan_code in ('BASICO', 'ESTANDAR', 'PLUS')),
+  duration_months smallint not null check (duration_months in (1, 3, 6, 12)),
+  amount_due numeric(10, 2) not null check (amount_due >= 0),
+  currency text not null default 'MXN' check (currency = 'MXN'),
+  full_name text not null check (char_length(pg_catalog.btrim(full_name)) between 2 and 120),
+  store_name text not null check (char_length(pg_catalog.btrim(store_name)) between 2 and 120),
+  status text not null default 'payment_pending' check (status = 'payment_pending'),
+  created_at timestamptz not null default pg_catalog.now()
+);
+
+alter table public.signup_codes enable row level security;
+alter table public.subscription_registrations enable row level security;
+
+revoke all on table public.signup_codes from public, anon, authenticated;
+revoke all on table public.subscription_registrations from public, anon, authenticated;
+
+create or replace function public.consume_signup_code_and_create_registration()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_metadata jsonb := coalesce(new.raw_user_meta_data, '{}'::jsonb);
+  v_signup_code text := upper(pg_catalog.btrim(coalesce(v_metadata ->> 'signup_code', '')));
+  v_product_id text := pg_catalog.lower(pg_catalog.btrim(coalesce(v_metadata ->> 'product_id', '')));
+  v_plan_code text := pg_catalog.upper(pg_catalog.btrim(coalesce(v_metadata ->> 'plan_code', '')));
+  v_duration_months smallint;
+  v_amount_due numeric(10, 2);
+  v_full_name text := pg_catalog.btrim(coalesce(v_metadata ->> 'full_name', ''));
+  v_store_name text := pg_catalog.btrim(coalesce(v_metadata ->> 'store_name', ''));
+  v_code_hash text;
+begin
+  if v_product_id = '' and v_signup_code = '' then
+    return new;
+  end if;
+
+  if v_signup_code = '' then
+    raise exception 'signup_code_required';
+  end if;
+
+  if v_product_id <> 'stockia' then
+    raise exception 'invalid_signup_product';
+  end if;
+
+  if v_plan_code not in ('BASICO', 'ESTANDAR', 'PLUS') then
+    raise exception 'invalid_signup_plan';
+  end if;
+
+  if coalesce(v_metadata ->> 'duration_months', '') not in ('1', '3', '6', '12') then
+    raise exception 'invalid_signup_duration';
+  end if;
+  v_duration_months := (v_metadata ->> 'duration_months')::smallint;
+
+  if char_length(v_full_name) not between 2 and 120
+    or char_length(v_store_name) not between 2 and 120 then
+    raise exception 'invalid_signup_profile';
+  end if;
+
+  v_amount_due := case v_plan_code
+    when 'BASICO' then case v_duration_months when 1 then 300 when 3 then 875 when 6 then 1750 when 12 then 3450 end
+    when 'ESTANDAR' then case v_duration_months when 1 then 400 when 3 then 1170 when 6 then 2340 when 12 then 4600 end
+    when 'PLUS' then case v_duration_months when 1 then 500 when 3 then 1450 when 6 then 2900 when 12 then 5700 end
+  end;
+
+  v_code_hash := pg_catalog.encode(extensions.digest(v_signup_code, 'sha256'), 'hex');
+
+  update public.signup_codes
+  set used_at = pg_catalog.now(),
+      used_by = new.id
+  where code_hash = v_code_hash
+    and used_at is null;
+
+  if not found then
+    raise exception 'signup_code_invalid_or_used';
+  end if;
+
+  insert into public.subscription_registrations (
+    user_id,
+    product_id,
+    plan_code,
+    duration_months,
+    amount_due,
+    full_name,
+    store_name
+  ) values (
+    new.id,
+    v_product_id,
+    v_plan_code,
+    v_duration_months,
+    v_amount_due,
+    v_full_name,
+    v_store_name
+  );
+
+  new.raw_user_meta_data := v_metadata - 'signup_code' - 'registration_status';
+  new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb) || pg_catalog.jsonb_build_object(
+    'registration_status', 'payment_pending',
+    'product_id', v_product_id,
+    'plan_code', v_plan_code,
+    'duration_months', v_duration_months
+  );
+
+  return new;
+end;
+$$;
+
+revoke all on function public.consume_signup_code_and_create_registration() from public, anon, authenticated;
+
+create trigger on_auth_user_created_consume_signup_code
+before insert on auth.users
+for each row
+execute function public.consume_signup_code_and_create_registration();
+
+-- Run in the Supabase SQL Editor to generate one code. Save the returned code;
+-- only its SHA-256 hash is stored and it cannot be retrieved again.
+-- with generated as (
+--   select upper(pg_catalog.encode(extensions.gen_random_bytes(12), 'hex')) as code
+-- ), inserted as (
+--   insert into public.signup_codes (code_hash)
+--   select pg_catalog.encode(extensions.digest(code, 'sha256'), 'hex')
+--   from generated
+--   returning code_hash
+-- )
+-- select generated.code
+-- from generated
+-- join inserted on inserted.code_hash = pg_catalog.encode(extensions.digest(generated.code, 'sha256'), 'hex');
+</file>
+
+<file path="supabase/migrations/20261112200000_promotional_trial_registration.sql">
+create table if not exists public.codigos_promocionales_saas (
+  id uuid primary key default gen_random_uuid(),
+  code_hash text not null unique check (code_hash ~ '^[0-9a-f]{64}$'),
+  dias_prueba integer not null check (dias_prueba between 1 and 90),
+  activo boolean not null default true,
+  created_by uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz,
+  used_by uuid references auth.users(id) on delete set null deferrable initially deferred,
+  used_at timestamptz,
+  constraint codigos_promocionales_used_by_requires_used_at
+    check (used_by is null or used_at is not null)
+);
+
+alter table public.codigos_promocionales_saas enable row level security;
+revoke all on table public.codigos_promocionales_saas from public, anon, authenticated;
+grant select, insert, update on table public.codigos_promocionales_saas to service_role;
+
+alter table public.subscription_registrations
+  drop constraint if exists subscription_registrations_pkey;
+
+alter table public.subscription_registrations
+  add column if not exists id uuid default gen_random_uuid(),
+  add column if not exists promo_days integer,
+  add column if not exists pin_hash text,
+  add column if not exists remote_user_id uuid,
+  add column if not exists remote_store_id uuid,
+  add column if not exists provisioning_error text;
+
+alter table public.subscription_registrations
+  alter column id set not null,
+  add constraint subscription_registrations_pkey primary key (id),
+  drop constraint if exists subscription_registrations_status_check,
+  add constraint subscription_registrations_status_check
+    check (status in ('payment_pending', 'provisioning', 'failed', 'trial_active')),
+  add constraint subscription_registrations_promo_days_check
+    check (promo_days is null or promo_days between 1 and 90);
+
+create index if not exists subscription_registrations_user_created_idx
+  on public.subscription_registrations (user_id, created_at desc);
+
+alter table public.subscription_registrations enable row level security;
+revoke all on table public.subscription_registrations from public, anon, authenticated;
+grant select, insert, update on table public.subscription_registrations to service_role;
+grant select, insert, update on table public.suscripciones_clientes to service_role;
+
+create or replace function public.stockia_package_amount(
+  p_plan_code text,
+  p_duration_months integer
+)
+returns numeric
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_amount numeric(10, 2);
+begin
+  select package.precio_final_mxn
+  into v_amount
+  from public.vista_paquetes_calculados as package
+  where package.producto = 'STOCKIA'
+    and package.plan_codigo_remoto = p_plan_code
+    and package.meses = p_duration_months
+    and package.activo;
+
+  if not found then
+    raise exception 'El plan o paquete de MiTienda no está disponible';
+  end if;
+
+  return v_amount;
+end;
+$$;
+
+revoke all on function public.stockia_package_amount(text, integer) from public, anon, authenticated;
+
+create or replace function public.consume_signup_code_and_create_registration()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_metadata jsonb := coalesce(new.raw_user_meta_data, '{}'::jsonb);
+  v_promo_code text := upper(btrim(coalesce(v_metadata ->> 'promo_code', '')));
+  v_product_id text := lower(btrim(coalesce(v_metadata ->> 'product_id', '')));
+  v_plan_code text := upper(btrim(coalesce(v_metadata ->> 'plan_code', '')));
+  v_duration_months integer;
+  v_amount_due numeric(10, 2);
+  v_promo_days integer;
+  v_full_name text := btrim(coalesce(v_metadata ->> 'full_name', ''));
+  v_store_name text := btrim(coalesce(v_metadata ->> 'store_name', ''));
+  v_pin_hash text := coalesce(v_metadata ->> 'pin_hash', '');
+  v_registration_id uuid;
+begin
+  if v_product_id = '' and v_promo_code = '' then
+    return new;
+  end if;
+
+  if v_product_id <> 'stockia' or v_promo_code = '' then
+    raise exception 'Se requiere un código promocional válido para registrar MiTienda';
+  end if;
+
+  if v_plan_code not in ('BASICO', 'ESTANDAR', 'PLUS') then
+    raise exception 'El plan de MiTienda no es válido';
+  end if;
+
+  if coalesce(v_metadata ->> 'duration_months', '') not in ('1', '3', '6', '12') then
+    raise exception 'La duración del paquete no es válida';
+  end if;
+  v_duration_months := (v_metadata ->> 'duration_months')::integer;
+
+  if char_length(v_full_name) not between 2 and 120
+    or char_length(v_store_name) not between 2 and 120
+    or v_pin_hash !~ '^[A-Za-z0-9+/]{8}$' then
+    raise exception 'Los datos del dueño o de la tienda no son válidos';
+  end if;
+
+  v_amount_due := public.stockia_package_amount(v_plan_code, v_duration_months);
+
+  update public.codigos_promocionales_saas
+  set used_by = new.id,
+      used_at = now()
+  where code_hash = encode(extensions.digest(v_promo_code, 'sha256'), 'hex')
+    and activo
+    and used_at is null
+    and (expires_at is null or expires_at > now())
+  returning dias_prueba into v_promo_days;
+
+  if not found then
+    raise exception 'El código promocional no es válido, expiró o ya fue utilizado';
+  end if;
+
+  insert into public.subscription_registrations (
+    user_id,
+    product_id,
+    plan_code,
+    duration_months,
+    amount_due,
+    full_name,
+    store_name,
+    status,
+    promo_days,
+    pin_hash
+  ) values (
+    new.id,
+    'stockia',
+    v_plan_code,
+    v_duration_months,
+    v_amount_due,
+    v_full_name,
+    v_store_name,
+    'provisioning',
+    v_promo_days,
+    v_pin_hash
+  )
+  returning id into v_registration_id;
+
+  new.raw_user_meta_data := v_metadata - 'promo_code' - 'pin_hash' - 'signup_code';
+  new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb) || jsonb_build_object(
+    'registration_status', 'trial_provisioning',
+    'pending_registration_id', v_registration_id,
+    'product_id', 'stockia',
+    'plan_code', v_plan_code,
+    'promo_days', v_promo_days
+  );
+
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created_consume_signup_code on auth.users;
+create trigger on_auth_user_created_consume_signup_code
+before insert on auth.users
+for each row
+execute function public.consume_signup_code_and_create_registration();
+
+revoke all on function public.consume_signup_code_and_create_registration() from public, anon, authenticated;
+
+create or replace function public.create_customer_promo_registration(
+  p_user_id uuid,
+  p_promo_code text,
+  p_full_name text,
+  p_store_name text,
+  p_pin_hash text,
+  p_plan_code text,
+  p_duration_months integer
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_plan_code text := upper(btrim(coalesce(p_plan_code, '')));
+  v_promo_days integer;
+  v_amount_due numeric(10, 2);
+  v_registration_id uuid;
+begin
+  if p_user_id is null or coalesce(btrim(p_promo_code), '') = '' then
+    raise exception 'Faltan datos para registrar la promoción';
+  end if;
+
+  if v_plan_code not in ('BASICO', 'ESTANDAR', 'PLUS')
+    or p_duration_months not in (1, 3, 6, 12)
+    or coalesce(btrim(p_full_name), '') !~ '^.{2,120}$'
+    or coalesce(btrim(p_store_name), '') !~ '^.{2,120}$'
+    or coalesce(p_pin_hash, '') !~ '^[A-Za-z0-9+/]{8}$' then
+    raise exception 'Los datos del dueño, la tienda o el paquete no son válidos';
+  end if;
+
+  v_amount_due := public.stockia_package_amount(v_plan_code, p_duration_months);
+
+  update public.codigos_promocionales_saas
+  set used_by = p_user_id,
+      used_at = now()
+  where code_hash = encode(extensions.digest(upper(btrim(p_promo_code)), 'sha256'), 'hex')
+    and activo
+    and used_at is null
+    and (expires_at is null or expires_at > now())
+  returning dias_prueba into v_promo_days;
+
+  if not found then
+    raise exception 'El código promocional no es válido, expiró o ya fue utilizado';
+  end if;
+
+  insert into public.subscription_registrations (
+    user_id,
+    product_id,
+    plan_code,
+    duration_months,
+    amount_due,
+    full_name,
+    store_name,
+    status,
+    promo_days,
+    pin_hash
+  ) values (
+    p_user_id,
+    'stockia',
+    v_plan_code,
+    p_duration_months,
+    v_amount_due,
+    btrim(p_full_name),
+    btrim(p_store_name),
+    'provisioning',
+    v_promo_days,
+    p_pin_hash
+  )
+  returning id into v_registration_id;
+
+  update auth.users
+  set raw_app_meta_data = coalesce(raw_app_meta_data, '{}'::jsonb) || jsonb_build_object(
+    'registration_status', 'trial_provisioning',
+    'pending_registration_id', v_registration_id,
+    'product_id', 'stockia',
+    'plan_code', v_plan_code,
+    'promo_days', v_promo_days
+  )
+  where id = p_user_id;
+
+  return v_registration_id;
+end;
+$$;
+
+revoke all on function public.create_customer_promo_registration(uuid, text, text, text, text, text, integer)
+  from public, anon, authenticated;
+grant execute on function public.create_customer_promo_registration(uuid, text, text, text, text, text, integer)
+  to service_role;
+
+create or replace function public.admin_generar_codigo_promocional(p_dias_prueba integer)
+returns table (codigo text, dias_prueba integer, creado_en timestamptz)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_code text;
+  v_attempt integer;
+begin
+  if not public.es_super_admin_saas() then
+    raise exception 'Se requiere rol de superadministrador';
+  end if;
+
+  if p_dias_prueba not between 1 and 90 then
+    raise exception 'Los días de prueba deben estar entre 1 y 90';
+  end if;
+
+  for v_attempt in 1..5 loop
+    v_code := upper(encode(extensions.gen_random_bytes(12), 'hex'));
+
+    insert into public.codigos_promocionales_saas (code_hash, dias_prueba, created_by)
+    values (
+      encode(extensions.digest(v_code, 'sha256'), 'hex'),
+      p_dias_prueba,
+      auth.uid()
+    )
+    on conflict (code_hash) do nothing;
+
+    if found then
+      return query select v_code, p_dias_prueba, now();
+      return;
+    end if;
+  end loop;
+
+  raise exception 'No se pudo generar un código promocional único';
+end;
+$$;
+
+revoke all on function public.admin_generar_codigo_promocional(integer) from public, anon;
+grant execute on function public.admin_generar_codigo_promocional(integer) to authenticated;
+</file>
+
+<file path="supabase/migrations/20261211100000_promotional_codes_catalog.sql">
+alter table public.codigos_promocionales_saas
+  add column if not exists producto text not null default 'STOCKIA',
+  add column if not exists plan_codigo text,
+  add column if not exists dias_prueba integer,
+  add column if not exists max_usos integer not null default 1,
+  add column if not exists usos_actuales integer not null default 0,
+  add column if not exists nota text;
+
+alter table public.codigos_promocionales_saas
+  alter column dias_prueba set default 7,
+  add constraint codigos_promocionales_saas_dias_check
+    check (dias_prueba is null or dias_prueba between 1 and 90),
+  add constraint codigos_promocionales_saas_usos_check
+    check (usos_actuales >= 0 and usos_actuales <= max_usos);
+
+update public.codigos_promocionales_saas
+set usos_actuales = greatest(usos_actuales, 1)
+where used_at is not null;
+
+update public.codigos_promocionales_saas
+set dias_prueba = 7
+where dias_prueba is null;
+
+alter table public.codigos_promocionales_saas
+  alter column dias_prueba set not null;
+
+create table if not exists public.codigos_promocionales_usos (
+  id uuid primary key default gen_random_uuid(),
+  codigo_id uuid not null references public.codigos_promocionales_saas(id) on delete cascade,
+  user_id uuid references auth.users(id) on delete set null,
+  email text,
+  plan_elegido text,
+  plan_efectivo text,
+  dias_prueba integer not null,
+  estado text not null default 'RESERVADO',
+  tienda_remota_id uuid,
+  created_at timestamptz not null default now()
+);
+
+create unique index if not exists codigos_promocionales_usos_codigo_user_uidx
+  on public.codigos_promocionales_usos (codigo_id, user_id)
+  where user_id is not null;
+
+alter table public.codigos_promocionales_usos enable row level security;
+revoke all on table public.codigos_promocionales_usos from public, anon, authenticated;
+grant select, insert, update, delete on table public.codigos_promocionales_usos to service_role;
+
+create or replace function public.reservar_codigo_promocional(
+  p_codigo text,
+  p_producto text,
+  p_plan_elegido text,
+  p_user_id uuid,
+  p_email text
+)
+returns table (uso_id uuid, codigo_id uuid, plan_efectivo text, dias_prueba integer)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_codigo public.codigos_promocionales_saas%rowtype;
+  v_uso_id uuid;
+  v_plan text;
+begin
+  select *
+  into v_codigo
+  from public.codigos_promocionales_saas
+  where code_hash = encode(extensions.digest(upper(btrim(p_codigo)), 'sha256'), 'hex')
+    and upper(btrim(producto)) = upper(btrim(p_producto))
+  for update;
+
+  if not found then raise exception 'El codigo promocional no existe'; end if;
+  if not v_codigo.activo then raise exception 'El codigo promocional esta desactivado'; end if;
+  if v_codigo.expires_at is not null and v_codigo.expires_at <= now() then
+    raise exception 'El codigo promocional ya expiro';
+  end if;
+  if v_codigo.usos_actuales >= v_codigo.max_usos then
+    raise exception 'El codigo promocional alcanzo su limite de usos';
+  end if;
+  if exists (
+    select 1 from public.codigos_promocionales_usos
+    where codigo_id = v_codigo.id and user_id = p_user_id
+  ) then raise exception 'Ya utilizaste este codigo promocional'; end if;
+
+  v_plan := upper(btrim(coalesce(
+    nullif(btrim(p_plan_elegido), ''),
+    nullif(btrim(v_codigo.plan_codigo), ''),
+    'BASICO'
+  )));
+  if v_plan not in ('BASICO', 'ESTANDAR', 'PLUS') then
+    raise exception 'El plan seleccionado no es valido';
+  end if;
+
+  update public.codigos_promocionales_saas
+  set usos_actuales = usos_actuales + 1
+  where id = v_codigo.id;
+
+  insert into public.codigos_promocionales_usos (
+    codigo_id, user_id, email, plan_elegido, plan_efectivo, dias_prueba, estado
+  ) values (
+    v_codigo.id, p_user_id, p_email, p_plan_elegido, v_plan, v_codigo.dias_prueba, 'RESERVADO'
+  ) returning id into v_uso_id;
+
+  return query select v_uso_id, v_codigo.id, v_plan, v_codigo.dias_prueba;
+end;
+$$;
+
+revoke all on function public.reservar_codigo_promocional(text, text, text, uuid, text) from public, anon, authenticated;
+grant execute on function public.reservar_codigo_promocional(text, text, text, uuid, text) to service_role;
+
+create or replace function public.liberar_uso_codigo_promocional(p_uso_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_codigo_id uuid;
+begin
+  select codigo_id into v_codigo_id
+  from public.codigos_promocionales_usos
+  where id = p_uso_id and estado = 'RESERVADO'
+  for update;
+
+  if found then
+    delete from public.codigos_promocionales_usos where id = p_uso_id;
+    update public.codigos_promocionales_saas
+    set usos_actuales = greatest(usos_actuales - 1, 0)
+    where id = v_codigo_id;
+  end if;
+end;
+$$;
+
+revoke all on function public.liberar_uso_codigo_promocional(uuid) from public, anon, authenticated;
+grant execute on function public.liberar_uso_codigo_promocional(uuid) to service_role;
+</file>
+
+<file path="supabase/mitienda-migrations/20261112200000_idempotent_catalog_provisioning.sql">
+alter table public.tiendas
+  add column if not exists registro_catalogo_id uuid;
+
+create unique index if not exists tiendas_registro_catalogo_id_uidx
+  on public.tiendas (registro_catalogo_id)
+  where registro_catalogo_id is not null;
+
+create or replace function public.puente_provisionar_tienda_catalogo(
+  p_registro_catalogo_id uuid,
+  p_usuario_id uuid,
+  p_email_dueno text,
+  p_nombre_dueno text,
+  p_nombre_tienda text,
+  p_pin_hash text,
+  p_plan_id text,
+  p_dias_prueba_gratis integer
+)
+returns table (
+  tienda_id uuid,
+  fecha_vencimiento timestamptz,
+  dia_corte_ancla integer
+)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_tienda_id uuid;
+  v_vencimiento timestamptz;
+  v_dia_corte integer;
+begin
+  if p_registro_catalogo_id is null
+    or p_usuario_id is null
+    or p_dias_prueba_gratis not between 1 and 90 then
+    raise exception 'Los datos de provisión de MiTienda no son válidos';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext(p_registro_catalogo_id::text));
+
+  select t.id, t.fecha_vencimiento, t.dia_corte_ancla
+  into v_tienda_id, v_vencimiento, v_dia_corte
+  from public.tiendas as t
+  where t.registro_catalogo_id = p_registro_catalogo_id
+  for update;
+
+  if found then
+    return query select v_tienda_id, v_vencimiento, v_dia_corte;
+    return;
+  end if;
+
+  select provisioned.tienda_id, provisioned.fecha_vencimiento, provisioned.dia_corte_ancla
+  into v_tienda_id, v_vencimiento, v_dia_corte
+  from public.puente_provisionar_tienda(
+    p_usuario_id,
+    p_email_dueno,
+    p_nombre_dueno,
+    p_nombre_tienda,
+    p_pin_hash,
+    p_plan_id,
+    0,
+    p_dias_prueba_gratis
+  ) as provisioned;
+
+  update public.tiendas
+  set registro_catalogo_id = p_registro_catalogo_id
+  where id = v_tienda_id;
+
+  return query select v_tienda_id, v_vencimiento, v_dia_corte;
+end;
+$$;
+
+revoke all on function public.puente_provisionar_tienda_catalogo(uuid, uuid, text, text, text, text, text, integer)
+  from public, anon, authenticated;
+grant execute on function public.puente_provisionar_tienda_catalogo(uuid, uuid, text, text, text, text, text, integer)
+  to service_role;
 </file>
 
 <file path="eslint.config.js">
@@ -8474,305 +9706,6 @@ export const SessionButton = () => {
 };
 </file>
 
-<file path="src/context/AppContext.tsx">
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import type { Session } from '@supabase/supabase-js';
-import { supabase } from '../lib/supabase';
-
-type ToastType = 'success' | 'warn' | 'info';
-interface ToastInfo { id: number; msg: string; type: ToastType; }
-
-interface AccountUser {
-  initials: string;
-  name: string;
-  email: string;
-  plan: string;
-}
-
-export interface PromotionalRegistration {
-  email: string;
-  password: string;
-  fullName: string;
-  storeName: string;
-  pin: string;
-  promoCode: string;
-  planCode: 'BASICO' | 'ESTANDAR' | 'PLUS';
-  durationMonths: 1 | 3 | 6 | 12;
-}
-
-interface PromotionResponse {
-  registrationId: string;
-  status: 'trial_active' | 'failed';
-  promoDays: number | null;
-  expiresAt: string | null;
-  error?: string;
-}
-
-export interface RegistrationResult {
-  needsEmailConfirmation: boolean;
-  promoDays: number | null;
-  activationComplete: boolean;
-  activationMessage?: string;
-}
-
-interface AppContextType {
-  toasts: ToastInfo[];
-  addToast: (msg: string, type?: ToastType) => void;
-  removeToast: (id: number) => void;
-  authReady: boolean;
-  loggedIn: boolean;
-  login: (email: string, password: string) => Promise<void>;
-  registerWithPromotion: (registration: PromotionalRegistration) => Promise<RegistrationResult>;
-  logout: () => Promise<void>;
-  user: AccountUser | null;
-}
-
-const AppContext = createContext<AppContextType | undefined>(undefined);
-
-let toastId = 0;
-
-const getAuthErrorMessage = (message: string, isSignup = false) => {
-  const normalizedMessage = message.toLowerCase();
-  if (normalizedMessage.includes('invalid login credentials')) return 'El correo o la contraseña no son correctos.';
-  if (normalizedMessage.includes('email not confirmed')) return 'Confirma tu correo antes de iniciar sesión.';
-  if (normalizedMessage.includes('user already registered')) return 'Ya existe una cuenta con ese correo. Inicia sesión.';
-  if (isSignup && (normalizedMessage.includes('database error saving new user') || normalizedMessage.includes('promo_code'))) {
-    return 'No se pudo crear la cuenta. Verifica que el código promocional sea válido y no se haya usado, y que la migración esté aplicada en Supabase.';
-  }
-  return message;
-};
-
-const getFunctionErrorMessage = async (error: { message: string; context?: unknown }) => {
-  if (error.context instanceof Response) {
-    const body: unknown = await error.context.clone().json().catch(() => null);
-    if (body && typeof body === 'object' && 'error' in body && typeof body.error === 'string') {
-      return body.error;
-    }
-  }
-  return error.message || 'No se pudo completar la activación promocional.';
-};
-
-export function AppProvider({ children }: { children: ReactNode }) {
-  const [toasts, setToasts] = useState<ToastInfo[]>([]);
-  const [session, setSession] = useState<Session | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-
-  const removeToast = (id: number) => {
-    setToasts(previous => previous.filter(toast => toast.id !== id));
-  };
-
-  const addToast = (msg: string, type: ToastType = 'info') => {
-    const id = ++toastId;
-    setToasts(previous => [...previous, { id, msg, type }]);
-    setTimeout(() => removeToast(id), 2800);
-  };
-
-  useEffect(() => {
-    let active = true;
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      if (!active) return;
-      setSession(nextSession);
-      setAuthReady(true);
-    });
-
-    void supabase.auth.getSession().then(({ data, error }) => {
-      if (!active) return;
-      if (error) {
-        console.error('Error al restaurar la sesión de Supabase:', error);
-        addToast('No se pudo restaurar la sesión. Intenta iniciar sesión de nuevo.', 'warn');
-      }
-      setSession(data.session);
-      setAuthReady(true);
-    }).catch((error: unknown) => {
-      if (!active) return;
-      console.error('Error al restaurar la sesión de Supabase:', error);
-      addToast('No se pudo validar la sesión. Intenta iniciar sesión de nuevo.', 'warn');
-      setAuthReady(true);
-    });
-
-    return () => {
-      active = false;
-      subscription.unsubscribe();
-    };
-  }, []);
-
-  const login = async (email: string, password: string) => {
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email: email.trim().toLowerCase(),
-      password
-    });
-    if (error) throw new Error(getAuthErrorMessage(error.message));
-
-    if (data.user.app_metadata.registration_status === 'trial_provisioning') {
-      const { data: activation, error: activationError } = await supabase.functions.invoke<PromotionResponse>(
-        'mitienda-register-promotion',
-        { body: { password } }
-      );
-
-      if (activationError) {
-        addToast(await getFunctionErrorMessage(activationError), 'warn');
-      } else if (activation?.status === 'trial_active') {
-        const { error: refreshError } = await supabase.auth.refreshSession();
-        if (refreshError) console.error('No se pudo actualizar la sesión después de activar MiTienda:', refreshError);
-      } else if (activation?.status === 'failed') {
-        addToast(activation.error ?? 'No se pudo terminar de activar MiTienda. Intenta de nuevo.', 'warn');
-      }
-    }
-
-    addToast('Sesión iniciada correctamente', 'success');
-  };
-
-  const registerWithPromotion = async (registration: PromotionalRegistration): Promise<RegistrationResult> => {
-    const input = {
-      promoCode: registration.promoCode.trim().toUpperCase(),
-      fullName: registration.fullName.trim(),
-      storeName: registration.storeName.trim(),
-      pinHash: btoa(registration.pin),
-      planCode: registration.planCode,
-      durationMonths: registration.durationMonths
-    };
-
-    if (session) {
-      const { data, error } = await supabase.functions.invoke<PromotionResponse>(
-        'mitienda-register-promotion',
-        { body: { password: registration.password, registration: input } }
-      );
-      if (error) throw new Error(await getFunctionErrorMessage(error));
-      if (!data) throw new Error('El servicio no devolvió el resultado del código promocional.');
-      if (data.status === 'trial_active') {
-        const { error: refreshError } = await supabase.auth.refreshSession();
-        if (refreshError) console.error('No se pudo actualizar la sesión después de activar MiTienda:', refreshError);
-      }
-      return {
-        needsEmailConfirmation: false,
-        promoDays: data.promoDays,
-        activationComplete: data.status === 'trial_active',
-        activationMessage: data.error
-      };
-    }
-
-    const { data, error } = await supabase.auth.signUp({
-      email: registration.email.trim().toLowerCase(),
-      password: registration.password,
-      options: {
-        data: {
-          full_name: registration.fullName.trim(),
-          store_name: registration.storeName.trim(),
-          promo_code: input.promoCode,
-          pin_hash: input.pinHash,
-          product_id: 'stockia',
-          plan_code: registration.planCode,
-          duration_months: registration.durationMonths
-        }
-      }
-    });
-    if (error) throw new Error(getAuthErrorMessage(error.message, true));
-    if (!data.user) throw new Error('Supabase no devolvió los datos de la cuenta recién creada.');
-
-    const promoDays = Number(data.user.app_metadata.promo_days);
-    if (!Number.isInteger(promoDays) || promoDays < 1 || promoDays > 90) {
-      throw new Error('La cuenta se creó, pero Supabase no devolvió la duración de la promoción.');
-    }
-
-    if (!data.session) {
-      addToast('Cuenta creada. Confirma tu correo; al iniciar sesión se activará MiTienda.', 'success');
-      return { needsEmailConfirmation: true, promoDays, activationComplete: false };
-    }
-
-    const registrationId = data.user.app_metadata.pending_registration_id;
-    if (typeof registrationId !== 'string') {
-      addToast('La cuenta se creó, pero falta la solicitud de activación. Contacta soporte.', 'warn');
-      return {
-        needsEmailConfirmation: false,
-        promoDays,
-        activationComplete: false,
-        activationMessage: 'La cuenta se creó, pero no se encontró la solicitud de activación.'
-      };
-    }
-
-    const { data: activation, error: activationError } = await supabase.functions.invoke<PromotionResponse>(
-      'mitienda-register-promotion',
-      { body: { password: registration.password, registrationId } }
-    );
-
-    if (activationError) {
-      const activationMessage = await getFunctionErrorMessage(activationError);
-      addToast('La cuenta se creó, pero falta terminar la activación de MiTienda.', 'warn');
-      return { needsEmailConfirmation: false, promoDays, activationComplete: false, activationMessage };
-    }
-    if (!activation) {
-      return {
-        needsEmailConfirmation: false,
-        promoDays,
-        activationComplete: false,
-        activationMessage: 'La cuenta se creó, pero el servicio no confirmó la activación.'
-      };
-    }
-    if (activation.status === 'failed') {
-      addToast('La cuenta se creó, pero falta terminar la activación de MiTienda.', 'warn');
-      return {
-        needsEmailConfirmation: false,
-        promoDays: activation.promoDays ?? promoDays,
-        activationComplete: false,
-        activationMessage: activation.error
-      };
-    }
-
-    const { error: refreshError } = await supabase.auth.refreshSession();
-    if (refreshError) console.error('No se pudo actualizar la sesión después de activar MiTienda:', refreshError);
-    addToast('Cuenta y prueba gratuita de MiTienda activadas.', 'success');
-    return { needsEmailConfirmation: false, promoDays: activation.promoDays ?? promoDays, activationComplete: true };
-  };
-
-  const logout = async () => {
-    const { error } = await supabase.auth.signOut();
-    if (error) throw new Error(error.message);
-    addToast('Sesión cerrada. ¡Hasta pronto!', 'info');
-  };
-
-  const authUser = session?.user ?? null;
-  const user = useMemo<AccountUser | null>(() => {
-    if (!authUser) return null;
-    const metadata = authUser.user_metadata;
-    const metadataName = typeof metadata.full_name === 'string' ? metadata.full_name.trim() : '';
-    const name = metadataName || authUser.email?.split('@')[0] || 'Usuario';
-    const initials = name.split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join('').toUpperCase() || 'U';
-    const registrationStatus = authUser.app_metadata.registration_status;
-
-    return {
-      initials,
-      name,
-      email: authUser.email ?? '',
-      plan: registrationStatus === 'trial_provisioning'
-        ? 'Activación pendiente'
-        : registrationStatus === 'trial_active'
-          ? 'Prueba gratis'
-          : registrationStatus === 'payment_pending'
-            ? 'Pago pendiente'
-            : 'Cuenta AhorraTiempo'
-    };
-  }, [authUser]);
-
-  return (
-    <AppContext.Provider value={{
-      toasts, addToast, removeToast,
-      authReady,
-      loggedIn: Boolean(session),
-      login, registerWithPromotion, logout,
-      user
-    }}>
-      {children}
-    </AppContext.Provider>
-  );
-}
-
-export const useAppContext = () => {
-  const context = useContext(AppContext);
-  if (!context) throw new Error('useAppContext must be used within AppProvider');
-  return context;
-};
-</file>
-
 <file path="src/data/products.ts">
 // src/data/products.ts
 import { Product, PlatformSlide } from '../types';
@@ -8880,472 +9813,6 @@ export const products: Product[] = [
     id: 'mesa', name: 'Mesa', badge: 'RS', color: '#8a5cd6', rgb: '138,92,214', tag: 'Restaurantes', heroT: '', heroS: '', desc: '', img: '/restaurantes.jpg', thumb: '/restaurantes.jpg', heroImages: ['/restaurantes.jpg'], monthly: 59, bullets: [], detailedFeats: [], mock: { side: [], main: 'kds' }, enabled: false
   }
 ];
-</file>
-
-<file path="src/products/stockia/components/suscripcion/FormularioSuscripcion.tsx">
-import { useEffect, useState, type FormEvent } from 'react';
-import { Eye, EyeOff } from 'lucide-react';
-import { Link, useNavigate } from 'react-router-dom';
-import { ic } from '../../../../utils/icons';
-import { useAppContext } from '../../../../context/AppContext';
-import {
-  getStockiaQuote,
-  type SubscriptionDuration,
-  type SubscriptionPlan
-} from '../../subscription';
-
-export type PaymentMethod = 'domiciliado' | 'oxxo' | 'tarjeta';
-
-interface FormularioSuscripcionProps {
-  plan: SubscriptionPlan;
-  planes: SubscriptionPlan[];
-  alVolver: () => void;
-  alCompletar: (metodo: PaymentMethod) => void;
-  alCambiarPlan: (plan: SubscriptionPlan) => void;
-}
-
-const mesesDisponibles: SubscriptionDuration[] = [1, 3, 6, 12];
-
-const money = (amount: number) =>
-  amount.toLocaleString('es-MX', { style: 'currency', currency: 'MXN' });
-
-export default function FormularioSuscripcion({
-  plan,
-  planes,
-  alVolver,
-  alCompletar,
-  alCambiarPlan
-}: FormularioSuscripcionProps) {
-  const { loggedIn, user, registerWithPromotion } = useAppContext();
-  const navigate = useNavigate();
-  const [planListOpen, setPlanListOpen] = useState(false);
-  const [storesInfoOpen, setStoresInfoOpen] = useState(false);
-  const [hasPromoCode, setHasPromoCode] = useState(false);
-  const [promoCode, setPromoCode] = useState('');
-  const [promoDays, setPromoDays] = useState<number | null>(null);
-  const [months, setMonths] = useState<SubscriptionDuration>(1);
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('oxxo');
-  const [showPin, setShowPin] = useState(false);
-  const [showPassword, setShowPassword] = useState(false);
-  const [showPasswordConfirmation, setShowPasswordConfirmation] = useState(false);
-  const [formError, setFormError] = useState('');
-  const [registrationMessage, setRegistrationMessage] = useState('');
-  const [isRegistering, setIsRegistering] = useState(false);
-  const [registrationComplete, setRegistrationComplete] = useState(false);
-  const [emailConfirmationRequired, setEmailConfirmationRequired] = useState(false);
-  const [form, setForm] = useState({
-    email: '',
-    emailConfirmation: '',
-    username: '',
-    storeName: '',
-    pin: '',
-    password: '',
-    passwordConfirmation: ''
-  });
-
-  const quote = getStockiaQuote(plan, months);
-
-  useEffect(() => {
-    if (!loggedIn || !user?.email) return;
-    setForm(current => ({
-      ...current,
-      email: user.email,
-      emailConfirmation: user.email
-    }));
-  }, [loggedIn, user?.email]);
-
-  const updateField = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const { name, value } = event.currentTarget;
-    const normalizedValue = name === 'pin'
-      ? value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6)
-      : name === 'email' || name === 'emailConfirmation'
-        ? value.trimStart()
-        : value;
-
-    setForm(current => ({ ...current, [name]: normalizedValue }));
-    setFormError('');
-    setRegistrationMessage('');
-  };
-
-  const submitForm = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    setFormError('');
-
-    if (!loggedIn && form.email.trim().toLowerCase() !== form.emailConfirmation.trim().toLowerCase()) {
-      setFormError('Los correos electrónicos no coinciden.');
-      return;
-    }
-    if (!/^[A-Z]{2}\d{4}$/.test(form.pin)) {
-      setFormError('El PIN debe tener exactamente 2 letras y 4 números (por ejemplo, AB1234).');
-      return;
-    }
-    if (!/^(?=.*[A-Z])(?=.*[^A-Za-z0-9]).{8,128}$/.test(form.password)) {
-      setFormError('La contraseña debe tener al menos 8 caracteres, una mayúscula y un carácter especial.');
-      return;
-    }
-    if (form.password !== form.passwordConfirmation) {
-      setFormError('Las contraseñas no coinciden.');
-      return;
-    }
-
-    if (hasPromoCode) {
-      if (!promoCode.trim()) {
-        setFormError('Escribe tu código promocional.');
-        return;
-      }
-
-      setIsRegistering(true);
-      try {
-        const result = await registerWithPromotion({
-          email: form.email,
-          password: form.password,
-          fullName: form.username,
-          storeName: form.storeName,
-          pin: form.pin,
-          promoCode,
-          planCode: plan.code,
-          durationMonths: months
-        });
-
-        setRegistrationComplete(true);
-        setEmailConfirmationRequired(result.needsEmailConfirmation);
-        setPromoDays(result.promoDays);
-        setForm(current => ({ ...current, pin: '', password: '', passwordConfirmation: '' }));
-        setPromoCode('');
-        if (result.needsEmailConfirmation) {
-          setRegistrationMessage(`Cuenta creada. Confirma tu correo para activar la prueba gratuita${result.promoDays ? ` de ${result.promoDays} días` : ''}.`);
-        } else if (result.activationComplete) {
-          const trialDuration = result.promoDays
-            ? ` con ${result.promoDays} ${result.promoDays === 1 ? 'día gratuito' : 'días gratuitos'}`
-            : '';
-          setRegistrationMessage(`MiTienda quedó activa${trialDuration}. Al terminar el periodo, se solicitará un pago para continuar.`);
-        } else {
-          setRegistrationMessage(result.activationMessage ?? 'Tu cuenta se creó, pero la activación de MiTienda está pendiente. Inicia sesión de nuevo para reintentar.');
-          navigate('/cuenta', { replace: true });
-        }
-      } catch (error) {
-        setFormError(error instanceof Error ? error.message : 'No se pudo crear la cuenta. Verifica el código e intenta de nuevo.');
-      } finally {
-        setIsRegistering(false);
-      }
-      return;
-    }
-
-    alCompletar(paymentMethod);
-  };
-
-  const inputStyle = {
-    width: '100%',
-    padding: '12px 16px',
-    borderRadius: '8px',
-    border: '1px solid var(--line)',
-    background: 'rgba(255,255,255,0.8)',
-    color: 'var(--ink)',
-    fontSize: '15px',
-    outline: 'none'
-  } as const;
-  const labelStyle = {
-    display: 'block',
-    fontSize: '14px',
-    fontWeight: 500,
-    color: 'var(--mut)',
-    marginBottom: '8px'
-  } as const;
-  const sectionHeadingStyle = {
-    fontSize: '1.2rem',
-    marginBottom: '16px',
-    borderBottom: '1px solid var(--line)',
-    paddingBottom: '8px'
-  } as const;
-  const secretFieldStyle = { ...inputStyle, paddingRight: '48px' } as const;
-  const visibilityButtonStyle = {
-    position: 'absolute' as const,
-    right: '12px',
-    top: '50%',
-    transform: 'translateY(-50%)',
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    color: 'var(--mut)',
-    padding: '4px'
-  };
-
-  return (
-    <div className="glass" style={{ maxWidth: '720px', margin: '0 auto', borderRadius: '24px', padding: 'clamp(20px, 5vw, 40px)', textAlign: 'left' }}>
-      <button
-        type="button"
-        onClick={alVolver}
-        style={{ color: 'var(--mut)', display: 'inline-flex', alignItems: 'center', gap: '8px', marginBottom: '24px', fontSize: '14px' }}
-      >
-        {ic('arrowL', 16)} Volver a los planes
-      </button>
-
-      <div style={{ marginBottom: '24px' }}>
-        <h3 style={{ fontSize: '1.5rem', marginBottom: '8px' }}>
-          {hasPromoCode ? 'Activar prueba promocional de MiTienda' : 'Crear una tienda MiTienda'}
-        </h3>
-        <p style={{ color: 'var(--mut)', fontSize: '14px' }}>
-          {hasPromoCode
-            ? 'Si el código es válido, se creará tu cuenta y la tienda tendrá los días gratuitos asignados a esa promoción.'
-            : 'Completa los datos del dueño y del comercio. El correo puede tener varias tiendas.'}
-        </p>
-      </div>
-
-      <div style={{ background: 'rgba(var(--prgb), 0.1)', borderRadius: '12px', marginBottom: '24px', border: '1px solid rgba(var(--prgb), 0.2)', overflow: 'hidden' }}>
-        <button
-          type="button"
-          aria-expanded={planListOpen}
-          onClick={() => setPlanListOpen(open => !open)}
-          style={{ width: '100%', padding: '18px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', textAlign: 'left' }}
-        >
-          <span>
-            <span style={{ display: 'block', fontSize: '12px', color: 'var(--pc)', fontWeight: 600, textTransform: 'uppercase' }}>Plan seleccionado</span>
-            <span style={{ display: 'block', fontSize: '18px', fontWeight: 600, color: 'var(--ink)' }}>{plan.name}</span>
-          </span>
-          <span style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <strong style={{ fontSize: '20px', color: 'var(--ink)' }}>{money(plan.monthlyPrice)}<small style={{ fontSize: '13px', color: 'var(--mut)', fontWeight: 400 }}> / mes</small></strong>
-            {ic('chevD', 20)}
-          </span>
-        </button>
-        {planListOpen && (
-          <div style={{ borderTop: '1px solid rgba(var(--prgb), 0.2)', padding: '12px 20px', background: 'rgba(255,255,255,0.5)' }}>
-            {planes.map(option => (
-              <button
-                key={option.code}
-                type="button"
-                aria-pressed={option.code === plan.code}
-                onClick={() => {
-                  alCambiarPlan(option);
-                  setPlanListOpen(false);
-                }}
-                style={{ width: '100%', display: 'flex', justifyContent: 'space-between', padding: '12px', borderRadius: '8px', background: option.code === plan.code ? 'var(--cream)' : 'transparent', textAlign: 'left' }}
-              >
-                <span style={{ fontWeight: option.code === plan.code ? 700 : 500 }}>{option.name}</span>
-                <span>{money(option.monthlyPrice)} / mes</span>
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <div style={{ marginBottom: '28px', border: '1px solid var(--line)', borderRadius: '12px', padding: '16px' }}>
-        <button
-          type="button"
-          aria-expanded={storesInfoOpen}
-          onClick={() => setStoresInfoOpen(open => !open)}
-          style={{ width: '100%', display: 'flex', justifyContent: 'space-between', textAlign: 'left', fontWeight: 600 }}
-        >
-          ¿Ya tienes tiendas MiTienda con este correo?
-          {ic('chevD', 18)}
-        </button>
-        {storesInfoOpen && (
-          <p style={{ marginTop: '12px', fontSize: '14px', color: 'var(--mut)' }}>
-            Tus tiendas se mostrarán aquí únicamente después de verificar tu correo e iniciar sesión. Así evitamos revelar las tiendas asociadas a correos de otras personas. Este catálogo aún no está conectado al servicio de consulta.
-          </p>
-        )}
-      </div>
-
-      <form onSubmit={submitForm} style={{ display: 'flex', flexDirection: 'column', gap: '28px' }}>
-        <section>
-          <h3 style={sectionHeadingStyle}>Duración y precio</h3>
-          <fieldset style={{ border: 0, padding: 0 }}>
-            <legend style={{ ...labelStyle, marginBottom: '12px' }}>Elige el periodo que quieres contratar</legend>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: '8px' }}>
-              {mesesDisponibles.map(duration => {
-                const optionQuote = getStockiaQuote(plan, duration);
-                return (
-                  <label key={duration} style={{ border: months === duration ? '2px solid var(--pc)' : '1px solid var(--line)', background: months === duration ? 'rgba(var(--prgb), 0.05)' : '#fff', borderRadius: '8px', padding: '12px 8px', textAlign: 'center', cursor: paymentMethod === 'tarjeta' && duration !== 1 ? 'not-allowed' : 'pointer', opacity: paymentMethod === 'tarjeta' && duration !== 1 ? 0.55 : 1 }}>
-                    <input
-                      type="radio"
-                      name="duration"
-                      value={duration}
-                      checked={months === duration}
-                      disabled={paymentMethod === 'tarjeta' && duration !== 1}
-                      onChange={() => setMonths(duration)}
-                    />
-                    <span style={{ display: 'block', fontWeight: 600 }}>{duration} {duration === 1 ? 'mes' : 'meses'}</span>
-                    <span style={{ display: 'block', fontSize: '13px' }}>{money(optionQuote.total)}</span>
-                    {optionQuote.discount > 0 && (
-                      <span style={{ display: 'block', fontSize: '12px', color: 'var(--ok)' }}>Ahorras {money(optionQuote.discount)}</span>
-                    )}
-                  </label>
-                );
-              })}
-            </div>
-          </fieldset>
-        </section>
-
-        <section>
-          <h3 style={sectionHeadingStyle}>Datos de la cuenta y del comercio</h3>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px' }}>
-            <div>
-              <label htmlFor="subscription-email" style={labelStyle}>Correo electrónico</label>
-              <input id="subscription-email" type="email" name="email" autoComplete="email" required maxLength={254} value={form.email} onChange={updateField} readOnly={loggedIn} style={inputStyle} placeholder="tu@correo.com" />
-            </div>
-            <div>
-              <label htmlFor="subscription-email-confirmation" style={labelStyle}>Confirmar correo electrónico</label>
-              <input id="subscription-email-confirmation" type="email" name="emailConfirmation" autoComplete="email" required maxLength={254} value={form.emailConfirmation} onChange={updateField} readOnly={loggedIn} style={inputStyle} placeholder="Repite tu correo" />
-            </div>
-            <div>
-              <label htmlFor="subscription-username" style={labelStyle}>Nombre de usuario / dueño</label>
-              <input id="subscription-username" type="text" name="username" autoComplete="name" required minLength={2} maxLength={80} value={form.username} onChange={updateField} style={inputStyle} placeholder="Nombre del dueño" />
-            </div>
-            <div>
-              <label htmlFor="subscription-store-name" style={labelStyle}>Nombre del comercio</label>
-              <input id="subscription-store-name" type="text" name="storeName" required minLength={2} maxLength={120} value={form.storeName} onChange={updateField} style={inputStyle} placeholder="Ej. Abarrotes La Esperanza" />
-            </div>
-            <div>
-              <label htmlFor="subscription-pin" style={labelStyle}>PIN (2 letras y 4 números)</label>
-              <p id="subscription-pin-help" style={{ marginBottom: '8px', color: 'var(--mut)', fontSize: '13px' }}>
-                PIN de acceso rápido para identificar al dueño en MiTienda; no sustituye la contraseña de tu cuenta.
-              </p>
-              <div style={{ position: 'relative' }}>
-                <input id="subscription-pin" type={showPin ? 'text' : 'password'} name="pin" autoComplete="off" required minLength={6} maxLength={6} pattern="[A-Za-z]{2}[0-9]{4}" title="Escribe 2 letras seguidas de 4 números, por ejemplo AB1234" aria-describedby="subscription-pin-help" value={form.pin} onChange={updateField} style={secretFieldStyle} placeholder="AB1234" />
-                <button type="button" onClick={() => setShowPin(visible => !visible)} aria-label={showPin ? 'Ocultar PIN' : 'Mostrar PIN'} aria-pressed={showPin} style={visibilityButtonStyle}>
-                  {showPin ? <EyeOff size={18} /> : <Eye size={18} />}
-                </button>
-              </div>
-            </div>
-            <div>
-              <label htmlFor="subscription-password" style={labelStyle}>Contraseña</label>
-              <p id="subscription-password-help" style={{ marginBottom: '8px', color: 'var(--mut)', fontSize: '13px' }}>
-                Mínimo 8 caracteres, una mayúscula y un carácter especial (por ejemplo, ! o #).
-              </p>
-              <div style={{ position: 'relative' }}>
-                <input id="subscription-password" type={showPassword ? 'text' : 'password'} name="password" autoComplete="new-password" required minLength={8} maxLength={128} pattern="(?=.*[A-Z])(?=.*[^A-Za-z0-9]).{8,128}" title="Usa al menos 8 caracteres, una mayúscula y un carácter especial." aria-describedby="subscription-password-help" value={form.password} onChange={updateField} style={secretFieldStyle} placeholder="Mínimo 8 caracteres" />
-                <button type="button" onClick={() => setShowPassword(visible => !visible)} aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'} aria-pressed={showPassword} style={visibilityButtonStyle}>
-                  {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
-                </button>
-              </div>
-            </div>
-            <div>
-              <label htmlFor="subscription-password-confirmation" style={labelStyle}>Confirmar contraseña</label>
-              <div style={{ position: 'relative' }}>
-                <input id="subscription-password-confirmation" type={showPasswordConfirmation ? 'text' : 'password'} name="passwordConfirmation" autoComplete="new-password" required minLength={8} maxLength={128} pattern="(?=.*[A-Z])(?=.*[^A-Za-z0-9]).{8,128}" title="Usa al menos 8 caracteres, una mayúscula y un carácter especial." value={form.passwordConfirmation} onChange={updateField} style={secretFieldStyle} placeholder="Repite tu contraseña" />
-                <button type="button" onClick={() => setShowPasswordConfirmation(visible => !visible)} aria-label={showPasswordConfirmation ? 'Ocultar confirmación de contraseña' : 'Mostrar confirmación de contraseña'} aria-pressed={showPasswordConfirmation} style={visibilityButtonStyle}>
-                  {showPasswordConfirmation ? <EyeOff size={18} /> : <Eye size={18} />}
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section style={{ border: '1px solid var(--line)', borderRadius: '12px', padding: '16px' }}>
-          <label style={{ display: 'flex', alignItems: 'center', gap: '10px', fontWeight: 600, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={hasPromoCode}
-              disabled={registrationComplete}
-              onChange={event => {
-                const checked = event.currentTarget.checked;
-                setHasPromoCode(checked);
-                setPromoCode('');
-                setPromoDays(null);
-                setFormError('');
-                setRegistrationMessage('');
-              }}
-            />
-            Tengo un código promocional
-          </label>
-          {hasPromoCode && (
-            <div style={{ marginTop: '14px' }}>
-              <label htmlFor="promo-code" style={labelStyle}>Código promocional</label>
-              <input
-                id="promo-code"
-                type="text"
-                autoComplete="one-time-code"
-                required
-                maxLength={64}
-                value={promoCode}
-                onChange={event => {
-                  setPromoCode(event.currentTarget.value.toUpperCase());
-                  setFormError('');
-                  setRegistrationMessage('');
-                }}
-                style={inputStyle}
-                placeholder="Escribe tu código promocional"
-              />
-              <p style={{ marginTop: '8px', color: 'var(--mut)', fontSize: '13px' }}>
-                El código es de un solo uso. Si es válido, se aplican los días gratuitos definidos para esta promoción y no se solicita pago ahora.
-              </p>
-            </div>
-          )}
-          {registrationMessage && <p role="status" style={{ marginTop: '12px', color: 'var(--ok)', fontSize: '14px' }}>{registrationMessage}</p>}
-          {emailConfirmationRequired && (
-            <Link to="/iniciar-sesion" style={{ display: 'inline-block', marginTop: '10px', color: 'var(--accent-d)', fontWeight: 600 }}>
-              Ir a iniciar sesión
-            </Link>
-          )}
-        </section>
-
-        {!hasPromoCode && <section>
-          <h3 style={sectionHeadingStyle}>Forma de pago</h3>
-          <fieldset style={{ border: 0, padding: 0, display: 'grid', gap: '12px' }}>
-            <legend style={{ ...labelStyle, marginBottom: '12px' }}>Selecciona cómo pagarás</legend>
-            <label style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', border: paymentMethod === 'domiciliado' ? '2px solid var(--pc)' : '1px solid var(--line)', borderRadius: '10px', padding: '14px', cursor: 'pointer', background: '#fff' }}>
-              <input type="radio" name="paymentMethod" value="domiciliado" checked={paymentMethod === 'domiciliado'} onChange={() => setPaymentMethod('domiciliado')} />
-              <span><strong>Pago domiciliado</strong><span style={{ display: 'block', color: 'var(--mut)', fontSize: '13px' }}>Cargo automático cada {months} {months === 1 ? 'mes' : 'meses'}; requiere autorizar el mandato de pago.</span></span>
-            </label>
-            <label style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', border: paymentMethod === 'oxxo' ? '2px solid var(--pc)' : '1px solid var(--line)', borderRadius: '10px', padding: '14px', cursor: 'pointer', background: '#fff' }}>
-              <input type="radio" name="paymentMethod" value="oxxo" checked={paymentMethod === 'oxxo'} onChange={() => setPaymentMethod('oxxo')} />
-              <span><strong>Pago único en OXXO</strong><span style={{ display: 'block', color: 'var(--mut)', fontSize: '13px' }}>Pagas este periodo con una ficha; no se renueva automáticamente.</span></span>
-            </label>
-            <label style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', border: paymentMethod === 'tarjeta' ? '2px solid var(--pc)' : '1px solid var(--line)', borderRadius: '10px', padding: '14px', cursor: 'pointer', background: '#fff' }}>
-              <input
-                type="radio"
-                name="paymentMethod"
-                value="tarjeta"
-                checked={paymentMethod === 'tarjeta'}
-                onChange={() => {
-                  setPaymentMethod('tarjeta');
-                  setMonths(1);
-                }}
-              />
-              <span><strong>Tarjeta · un solo mes</strong><span style={{ display: 'block', color: 'var(--mut)', fontSize: '13px' }}>Pago único por un mes, sin renovación automática. La opción estará disponible al conectar la pasarela.</span></span>
-            </label>
-          </fieldset>
-        </section>}
-
-        <section aria-label="Resumen de la contratación" style={{ border: '1px solid var(--line)', borderRadius: '12px', padding: '18px', background: 'rgba(255,255,255,0.55)' }}>
-          <h3 style={{ ...sectionHeadingStyle, marginBottom: '12px' }}>Resumen</h3>
-          <div style={{ display: 'grid', gap: '6px', fontSize: '14px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '16px' }}><span>Plan {plan.name} · {months} {months === 1 ? 'mes' : 'meses'}</span><span>{money(quote.subtotal)}</span></div>
-            {quote.discount > 0 && <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--ok)' }}><span>Descuento del paquete</span><span>-{money(quote.discount)}</span></div>}
-            <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid var(--line)', paddingTop: '10px', marginTop: '4px', fontWeight: 700, fontSize: '18px' }}>
-              <span>{hasPromoCode ? 'Pago inicial' : 'Total a pagar'}</span>
-              <span>{hasPromoCode ? money(0) : money(quote.total)}</span>
-            </div>
-            <span style={{ color: 'var(--mut)' }}>
-              {hasPromoCode
-                ? promoDays
-                  ? `Prueba gratuita por ${promoDays} ${promoDays === 1 ? 'día' : 'días'}; al vencer se solicitará pago para continuar.`
-                  : 'Los días gratuitos se mostrarán al validar el código promocional.'
-                : paymentMethod === 'domiciliado'
-                  ? `Renovación domiciliada cada ${months} ${months === 1 ? 'mes' : 'meses'}`
-                  : paymentMethod === 'oxxo' ? 'Pago único en OXXO' : 'Pago único con tarjeta · un mes'}
-            </span>
-          </div>
-        </section>
-
-        {formError && <p role="alert" style={{ color: '#b42318', fontSize: '14px' }}>{formError}</p>}
-
-        <div role="note" style={{ borderRadius: '10px', padding: '14px', background: 'rgba(255,190,46,0.14)', color: 'var(--ink)', fontSize: '13px' }}>
-          {hasPromoCode
-            ? 'La validación se realiza en el servidor. Un código válido crea la tienda con los días gratuitos asignados; cuando venza, la suscripción requerirá pago para continuar.'
-            : 'La pasarela de pago aún no está conectada. Continuar solo valida los datos; no crea una cuenta ni realiza un cobro.'}
-        </div>
-
-        <button
-          type="submit"
-          disabled={isRegistering || registrationComplete}
-          style={{ width: '100%', background: 'var(--coal)', color: '#fff', padding: '14px', borderRadius: '8px', fontWeight: 600, fontSize: '16px', opacity: isRegistering || registrationComplete ? 0.65 : 1 }}
-        >
-          {isRegistering ? 'Activando tienda…' : registrationComplete ? 'Registro enviado' : hasPromoCode ? 'Validar código y activar prueba' : 'Validar datos y continuar'}
-        </button>
-      </form>
-    </div>
-  );
-}
 </file>
 
 <file path="src/styles/global.css">
@@ -9728,6 +10195,926 @@ export const Footer = () => {
     </footer>
   );
 };
+</file>
+
+<file path="src/context/AppContext.tsx">
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import type { Session } from '@supabase/supabase-js';
+import { supabase } from '../lib/supabase';
+
+type ToastType = 'success' | 'warn' | 'info';
+interface ToastInfo { id: number; msg: string; type: ToastType; }
+
+interface AccountUser {
+  initials: string;
+  name: string;
+  email: string;
+  plan: string;
+}
+
+export interface PromoPreviewResult {
+  valid: boolean;
+  code: string;
+  planCode: 'BASICO' | 'ESTANDAR' | 'PLUS' | null;
+  promoDays: number;
+  remainingUses: number;
+  note: string | null;
+}
+
+export interface PromotionalRegistration {
+  email: string;
+  password: string;
+  fullName: string;
+  storeName: string;
+  pin: string;
+  promoCode: string;
+  planCode: 'BASICO' | 'ESTANDAR' | 'PLUS';
+}
+
+export interface RegistrationResult {
+  storeId: string;
+  planCode: string;
+  promoDays: number;
+  expiresAt: string;
+}
+
+interface AppContextType {
+  toasts: ToastInfo[];
+  addToast: (msg: string, type?: ToastType) => void;
+  removeToast: (id: number) => void;
+  authReady: boolean;
+  loggedIn: boolean;
+  login: (email: string, password: string) => Promise<void>;
+  previewPromoCode: (promoCode: string, product?: string) => Promise<PromoPreviewResult>;
+  registerWithPromotion: (registration: PromotionalRegistration) => Promise<RegistrationResult>;
+  logout: () => Promise<void>;
+  user: AccountUser | null;
+}
+
+const AppContext = createContext<AppContextType | undefined>(undefined);
+
+let toastId = 0;
+
+const getAuthErrorMessage = (message: string) => {
+  const normalizedMessage = message.toLowerCase();
+  if (normalizedMessage.includes('invalid login credentials')) return 'El correo o la contraseña no son correctos.';
+  if (normalizedMessage.includes('email not confirmed')) return 'Confirma tu correo antes de iniciar sesión.';
+  return message;
+};
+
+const getFunctionErrorMessage = async (error: { message: string; context?: unknown }) => {
+  if (error.context instanceof Response) {
+    const body: unknown = await error.context.clone().json().catch(() => null);
+    if (body && typeof body === 'object' && 'error' in body && typeof body.error === 'string') {
+      return body.error;
+    }
+  }
+  return error.message || 'No se pudo completar la activación promocional.';
+};
+
+export function AppProvider({ children }: { children: ReactNode }) {
+  const [toasts, setToasts] = useState<ToastInfo[]>([]);
+  const [session, setSession] = useState<Session | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+
+  const removeToast = (id: number) => {
+    setToasts(previous => previous.filter(toast => toast.id !== id));
+  };
+
+  const addToast = (msg: string, type: ToastType = 'info') => {
+    const id = ++toastId;
+    setToasts(previous => [...previous, { id, msg, type }]);
+    setTimeout(() => removeToast(id), 2800);
+  };
+
+  useEffect(() => {
+    let active = true;
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (!active) return;
+      setSession(nextSession);
+      setAuthReady(true);
+    });
+
+    void supabase.auth.getSession().then(({ data, error }) => {
+      if (!active) return;
+      if (error) {
+        console.error('Error al restaurar la sesión de Supabase:', error);
+        addToast('No se pudo restaurar la sesión. Intenta iniciar sesión de nuevo.', 'warn');
+      }
+      setSession(data.session);
+      setAuthReady(true);
+    }).catch((error: unknown) => {
+      if (!active) return;
+      console.error('Error al restaurar la sesión de Supabase:', error);
+      addToast('No se pudo validar la sesión. Intenta iniciar sesión de nuevo.', 'warn');
+      setAuthReady(true);
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  const login = async (email: string, password: string) => {
+    const { error } = await supabase.auth.signInWithPassword({
+      email: email.trim().toLowerCase(),
+      password
+    });
+    if (error) throw new Error(getAuthErrorMessage(error.message));
+    addToast('Sesión iniciada correctamente', 'success');
+  };
+
+  const previewPromoCode = async (promoCode: string, product = 'STOCKIA'): Promise<PromoPreviewResult> => {
+    const { data, error } = await supabase.functions.invoke<PromoPreviewResult>('mitienda-register-promotion', {
+      body: {
+        action: 'preview',
+        promoCode: promoCode.trim().toUpperCase(),
+        product
+      }
+    });
+    if (error) throw new Error(await getFunctionErrorMessage(error));
+    if (!data?.valid) throw new Error('El codigo promocional no es valido.');
+    return data;
+  };
+
+  const registerWithPromotion = async (registration: PromotionalRegistration): Promise<RegistrationResult> => {
+    const { data, error } = await supabase.functions.invoke<RegistrationResult>('mitienda-register-promotion', {
+      body: {
+        action: 'activate',
+        email: registration.email.trim().toLowerCase(),
+        password: registration.password,
+        fullName: registration.fullName.trim(),
+        storeName: registration.storeName.trim(),
+        pin: registration.pin.trim().toUpperCase(),
+        promoCode: registration.promoCode.trim().toUpperCase(),
+        planCode: registration.planCode
+      }
+    });
+    if (error) throw new Error(await getFunctionErrorMessage(error));
+    if (!data?.storeId || !data.planCode || !data.promoDays || !data.expiresAt) {
+      throw new Error('No se pudo confirmar la activacion de MiTienda.');
+    }
+
+    if (!session) {
+      const { error: signInError } = await supabase.auth.signInWithPassword({
+        email: registration.email.trim().toLowerCase(),
+        password: registration.password
+      });
+      if (signInError) {
+        console.error('La tienda se creo, pero no se pudo iniciar sesion:', signInError.message);
+        addToast('MiTienda se activo, pero no se pudo iniciar sesion automaticamente. Inicia sesion para continuar.', 'warn');
+      }
+    } else {
+      const { error: refreshError } = await supabase.auth.refreshSession();
+      if (refreshError) console.error('No se pudo actualizar la sesion despues de activar MiTienda:', refreshError);
+    }
+    addToast(`MiTienda activada con ${data.promoDays} dias de prueba.`, 'success');
+    return data;
+  };
+
+  const logout = async () => {
+    const { error } = await supabase.auth.signOut();
+    if (error) throw new Error(error.message);
+    addToast('Sesión cerrada. ¡Hasta pronto!', 'info');
+  };
+
+  const authUser = session?.user ?? null;
+  const user = useMemo<AccountUser | null>(() => {
+    if (!authUser) return null;
+    const metadata = authUser.user_metadata;
+    const metadataName = typeof metadata.full_name === 'string' ? metadata.full_name.trim() : '';
+    const name = metadataName || authUser.email?.split('@')[0] || 'Usuario';
+    const initials = name.split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join('').toUpperCase() || 'U';
+    const registrationStatus = authUser.app_metadata.registration_status;
+
+    return {
+      initials,
+      name,
+      email: authUser.email ?? '',
+      plan: registrationStatus === 'trial_provisioning'
+        ? 'Activación pendiente'
+        : registrationStatus === 'trial_active'
+          ? 'Prueba gratis'
+          : registrationStatus === 'payment_pending'
+            ? 'Pago pendiente'
+            : 'Cuenta AhorraTiempo'
+    };
+  }, [authUser]);
+
+  return (
+    <AppContext.Provider value={{
+      toasts, addToast, removeToast,
+      authReady,
+      loggedIn: Boolean(session),
+      login, previewPromoCode, registerWithPromotion, logout,
+      user
+    }}>
+      {children}
+    </AppContext.Provider>
+  );
+}
+
+export const useAppContext = () => {
+  const context = useContext(AppContext);
+  if (!context) throw new Error('useAppContext must be used within AppProvider');
+  return context;
+};
+</file>
+
+<file path="src/products/stockia/components/suscripcion/FormularioSuscripcion.tsx">
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { Eye, EyeOff } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { ic } from '../../../../utils/icons';
+import { useAppContext, type PromoPreviewResult } from '../../../../context/AppContext';
+import { loadMitiendaDashboard, type MitiendaStoreMetrics } from '../../../../lib/mitiendaDashboard';
+import {
+  getStockiaQuote,
+  type SubscriptionDuration,
+  type SubscriptionPlan
+} from '../../subscription';
+
+export type PaymentMethod = 'domiciliado' | 'oxxo' | 'tarjeta';
+
+interface FormularioSuscripcionProps {
+  plan: SubscriptionPlan;
+  planes: SubscriptionPlan[];
+  alVolver: () => void;
+  alCompletar: (metodo: PaymentMethod) => void;
+  alCambiarPlan: (plan: SubscriptionPlan) => void;
+}
+
+const mesesDisponibles: SubscriptionDuration[] = [1, 3, 6, 12];
+
+const money = (amount: number) =>
+  amount.toLocaleString('es-MX', { style: 'currency', currency: 'MXN' });
+
+const planLabels: Record<string, string> = {
+  BASICO: 'Básico',
+  ESTANDAR: 'Estándar',
+  PLUS: 'Plus'
+};
+
+const storeStatusLabel = (store: MitiendaStoreMetrics) => {
+  if (store.blocked) return 'Bloqueada';
+  if (new Date(store.expiresAt).getTime() <= Date.now()) return 'Vencida';
+  if (store.isFreeTrial) return 'Prueba promocional';
+  return 'Activa';
+};
+
+export default function FormularioSuscripcion({
+  plan,
+  planes,
+  alVolver,
+  alCompletar,
+  alCambiarPlan
+}: FormularioSuscripcionProps) {
+  const { loggedIn, user, login, logout, previewPromoCode, registerWithPromotion } = useAppContext();
+
+  const [planListOpen, setPlanListOpen] = useState(false);
+  const [storesSectionOpen, setStoresSectionOpen] = useState(false);
+
+  // Login inline y tiendas existentes
+  const [inlineEmail, setInlineEmail] = useState('');
+  const [inlinePassword, setInlinePassword] = useState('');
+  const [showInlinePassword, setShowInlinePassword] = useState(false);
+  const [inlineLoading, setInlineLoading] = useState(false);
+  const [inlineError, setInlineError] = useState('');
+  const [existingStores, setExistingStores] = useState<MitiendaStoreMetrics[]>([]);
+  const [loadingStores, setLoadingStores] = useState(false);
+  const [storesError, setStoresError] = useState('');
+
+  // Código promocional
+  const [hasPromoCode, setHasPromoCode] = useState(false);
+  const [promoCode, setPromoCode] = useState('');
+  const [promoPreview, setPromoPreview] = useState<PromoPreviewResult | null>(null);
+  const [validatingPromo, setValidatingPromo] = useState(false);
+  const [promoError, setPromoError] = useState('');
+
+  // Formulario principal
+  const [months, setMonths] = useState<SubscriptionDuration>(1);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('oxxo');
+  const [showPin, setShowPin] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [showPasswordConfirmation, setShowPasswordConfirmation] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [activationSuccess, setActivationSuccess] = useState<{ days: number; expiresAt: string } | null>(null);
+  const [isRegistering, setIsRegistering] = useState(false);
+
+  const [form, setForm] = useState({
+    email: '',
+    emailConfirmation: '',
+    username: '',
+    storeName: '',
+    pin: '',
+    password: '',
+    passwordConfirmation: ''
+  });
+
+  const quote = getStockiaQuote(plan, months);
+  const planLockedByPromo = Boolean(hasPromoCode && promoPreview?.planCode);
+  const needsPasswordField = !loggedIn || existingStores.length === 0;
+
+  const fetchUserStores = useCallback(async () => {
+    setLoadingStores(true);
+    setStoresError('');
+    try {
+      const data = await loadMitiendaDashboard();
+      setExistingStores(data.stores);
+    } catch (error) {
+      setStoresError(error instanceof Error ? error.message : 'No se pudieron cargar tus tiendas.');
+    } finally {
+      setLoadingStores(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!loggedIn || !user?.email) {
+      setExistingStores([]);
+      return;
+    }
+    setForm((current) => ({
+      ...current,
+      email: user.email,
+      emailConfirmation: user.email,
+      username: current.username || user.name
+    }));
+    setStoresSectionOpen(true);
+    void fetchUserStores();
+  }, [loggedIn, user?.email, user?.name, fetchUserStores]);
+
+  const handleInlineLogin = async () => {
+    if (!inlineEmail.trim() || !inlinePassword) {
+      setInlineError('Ingresa tu correo y contraseña.');
+      return;
+    }
+    setInlineLoading(true);
+    setInlineError('');
+    try {
+      await login(inlineEmail, inlinePassword);
+      setInlinePassword('');
+    } catch (error) {
+      setInlineError(error instanceof Error ? error.message : 'No se pudo iniciar sesión.');
+    } finally {
+      setInlineLoading(false);
+    }
+  };
+
+  const handleValidatePromo = async () => {
+    if (!promoCode.trim()) {
+      setPromoError('Escribe tu código promocional.');
+      return;
+    }
+    setValidatingPromo(true);
+    setPromoError('');
+    setPromoPreview(null);
+    try {
+      const preview = await previewPromoCode(promoCode, 'STOCKIA');
+      setPromoPreview(preview);
+      if (preview.planCode) {
+        const matched = planes.find((p) => p.code === preview.planCode);
+        if (matched) alCambiarPlan(matched);
+      }
+    } catch (error) {
+      setPromoError(error instanceof Error ? error.message : 'El código promocional no es válido.');
+    } finally {
+      setValidatingPromo(false);
+    }
+  };
+
+  const updateField = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const { name, value } = event.currentTarget;
+    const normalizedValue = name === 'pin'
+      ? value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6)
+      : name === 'email' || name === 'emailConfirmation'
+        ? value.trimStart()
+        : value;
+
+    setForm((current) => ({ ...current, [name]: normalizedValue }));
+    setFormError('');
+  };
+
+  const submitForm = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setFormError('');
+
+    if (!loggedIn && form.email.trim().toLowerCase() !== form.emailConfirmation.trim().toLowerCase()) {
+      setFormError('Los correos electrónicos no coinciden.');
+      return;
+    }
+    if (!/^[A-Z]{2}\d{4}$/.test(form.pin)) {
+      setFormError('El PIN debe tener exactamente 2 letras y 4 números (por ejemplo, AB1234).');
+      return;
+    }
+    if (!loggedIn) {
+      if (!/^(?=.*[A-Z])(?=.*[^A-Za-z0-9]).{8,128}$/.test(form.password)) {
+        setFormError('La contraseña debe tener al menos 8 caracteres, una mayúscula y un carácter especial.');
+        return;
+      }
+      if (form.password !== form.passwordConfirmation) {
+        setFormError('Las contraseñas no coinciden.');
+        return;
+      }
+    } else if (existingStores.length === 0 && form.password.length < 8) {
+      setFormError('Ingresa la contraseña de tu cuenta para vincular MiTienda.');
+      return;
+    }
+
+    if (hasPromoCode) {
+      if (!promoCode.trim()) {
+        setFormError('Escribe tu código promocional.');
+        return;
+      }
+
+      setIsRegistering(true);
+      try {
+        let planToActivate = plan.code;
+        if (!promoPreview) {
+          const preview = await previewPromoCode(promoCode, 'STOCKIA');
+          setPromoPreview(preview);
+          if (preview.planCode) {
+            const matched = planes.find((p) => p.code === preview.planCode);
+            if (matched) alCambiarPlan(matched);
+            planToActivate = preview.planCode;
+          }
+        } else if (promoPreview.planCode) {
+          planToActivate = promoPreview.planCode;
+        }
+
+        const result = await registerWithPromotion({
+          email: form.email,
+          password: form.password,
+          fullName: form.username,
+          storeName: form.storeName,
+          pin: form.pin,
+          promoCode,
+          planCode: planToActivate
+        });
+
+        setActivationSuccess({ days: result.promoDays, expiresAt: result.expiresAt });
+        setForm((current) => ({ ...current, storeName: '', pin: '', password: '', passwordConfirmation: '' }));
+        setPromoCode('');
+        await fetchUserStores();
+      } catch (error) {
+        setFormError(error instanceof Error ? error.message : 'No se pudo activar la tienda con el código.');
+      } finally {
+        setIsRegistering(false);
+      }
+      return;
+    }
+
+    alCompletar(paymentMethod);
+  };
+
+  const inputStyle = {
+    width: '100%',
+    padding: '12px 16px',
+    borderRadius: '8px',
+    border: '1px solid var(--line)',
+    background: 'rgba(255,255,255,0.8)',
+    color: 'var(--ink)',
+    fontSize: '15px',
+    outline: 'none'
+  } as const;
+  const labelStyle = {
+    display: 'block',
+    fontSize: '14px',
+    fontWeight: 500,
+    color: 'var(--mut)',
+    marginBottom: '8px'
+  } as const;
+  const sectionHeadingStyle = {
+    fontSize: '1.2rem',
+    marginBottom: '16px',
+    borderBottom: '1px solid var(--line)',
+    paddingBottom: '8px'
+  } as const;
+  const secretFieldStyle = { ...inputStyle, paddingRight: '48px' } as const;
+  const visibilityButtonStyle = {
+    position: 'absolute' as const,
+    right: '12px',
+    top: '50%',
+    transform: 'translateY(-50%)',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    color: 'var(--mut)',
+    padding: '4px'
+  };
+
+  return (
+    <div className="glass" style={{ maxWidth: '720px', margin: '0 auto', borderRadius: '24px', padding: 'clamp(20px, 5vw, 40px)', textAlign: 'left' }}>
+      <button
+        type="button"
+        onClick={alVolver}
+        style={{ color: 'var(--mut)', display: 'inline-flex', alignItems: 'center', gap: '8px', marginBottom: '24px', fontSize: '14px' }}
+      >
+        {ic('arrowL', 16)} Volver a los planes
+      </button>
+
+      <div style={{ marginBottom: '24px' }}>
+        <h3 style={{ fontSize: '1.5rem', marginBottom: '8px' }}>
+          {hasPromoCode ? 'Activar prueba promocional de MiTienda' : 'Crear una tienda MiTienda'}
+        </h3>
+        <p style={{ color: 'var(--mut)', fontSize: '14px' }}>
+          {hasPromoCode
+            ? 'Ingresa tu código promocional para activar tu tienda sin pago inicial durante el periodo asignado.'
+            : 'Completa los datos del dueño y del comercio. Un mismo correo puede tener varias tiendas.'}
+        </p>
+      </div>
+
+      {/* SELECTOR DE PLAN */}
+      <div style={{ background: 'rgba(var(--prgb), 0.1)', borderRadius: '12px', marginBottom: '24px', border: '1px solid rgba(var(--prgb), 0.2)', overflow: 'hidden' }}>
+        <button
+          type="button"
+          disabled={planLockedByPromo}
+          aria-expanded={planListOpen}
+          onClick={() => setPlanListOpen((open) => !open)}
+          style={{ width: '100%', padding: '18px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', textAlign: 'left', opacity: planLockedByPromo ? 0.85 : 1, cursor: planLockedByPromo ? 'default' : 'pointer' }}
+        >
+          <span>
+            <span style={{ display: 'block', fontSize: '12px', color: 'var(--pc)', fontWeight: 600, textTransform: 'uppercase' }}>
+              {planLockedByPromo ? 'Plan fijado por código promocional' : 'Plan seleccionado'}
+            </span>
+            <span style={{ display: 'block', fontSize: '18px', fontWeight: 600, color: 'var(--ink)' }}>{plan.name}</span>
+          </span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <strong style={{ fontSize: '20px', color: 'var(--ink)' }}>
+              {money(plan.monthlyPrice)}<small style={{ fontSize: '13px', color: 'var(--mut)', fontWeight: 400 }}> / mes</small>
+            </strong>
+            {!planLockedByPromo && ic('chevD', 20)}
+          </span>
+        </button>
+        {planListOpen && !planLockedByPromo && (
+          <div style={{ borderTop: '1px solid rgba(var(--prgb), 0.2)', padding: '12px 20px', background: 'rgba(255,255,255,0.5)' }}>
+            {planes.map((option) => (
+              <button
+                key={option.code}
+                type="button"
+                aria-pressed={option.code === plan.code}
+                onClick={() => {
+                  alCambiarPlan(option);
+                  setPlanListOpen(false);
+                }}
+                style={{ width: '100%', display: 'flex', justifyContent: 'space-between', padding: '12px', borderRadius: '8px', background: option.code === plan.code ? 'var(--cream)' : 'transparent', textAlign: 'left' }}
+              >
+                <span style={{ fontWeight: option.code === plan.code ? 700 : 500 }}>{option.name}</span>
+                <span>{money(option.monthlyPrice)} / mes</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* SECCIÓN: ¿YA TIENES TIENDAS? CON LOGIN INLINE */}
+      <div style={{ marginBottom: '28px', border: '1px solid var(--line)', borderRadius: '12px', padding: '16px', background: 'rgba(255,255,255,0.45)' }}>
+        <button
+          type="button"
+          aria-expanded={storesSectionOpen}
+          onClick={() => setStoresSectionOpen((open) => !open)}
+          style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', textAlign: 'left', fontWeight: 600 }}
+        >
+          <span>
+            {loggedIn
+              ? `Tus tiendas MiTienda (${existingStores.length})`
+              : '¿Ya tienes tiendas MiTienda con tu correo?'}
+          </span>
+          {ic('chevD', 18)}
+        </button>
+
+        {storesSectionOpen && (
+          <div style={{ marginTop: '14px' }}>
+            {!loggedIn ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <p style={{ fontSize: '13px', color: 'var(--mut)' }}>
+                  Inicia sesión aquí para consultar tus tiendas actuales y vincular una nueva sucursal a la misma cuenta.
+                </p>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px' }}>
+                  <div>
+                    <label htmlFor="inline-login-email" style={labelStyle}>Correo electrónico</label>
+                    <input
+                      id="inline-login-email"
+                      type="email"
+                      value={inlineEmail}
+                      onChange={(e) => { setInlineEmail(e.target.value); setInlineError(''); }}
+                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void handleInlineLogin(); } }}
+                      style={inputStyle}
+                      placeholder="tu@correo.com"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="inline-login-password" style={labelStyle}>Contraseña</label>
+                    <div style={{ position: 'relative' }}>
+                      <input
+                        id="inline-login-password"
+                        type={showInlinePassword ? 'text' : 'password'}
+                        value={inlinePassword}
+                        onChange={(e) => { setInlinePassword(e.target.value); setInlineError(''); }}
+                        onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void handleInlineLogin(); } }}
+                        style={secretFieldStyle}
+                        placeholder="Tu contraseña"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowInlinePassword((v) => !v)}
+                        aria-label={showInlinePassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
+                        style={visibilityButtonStyle}
+                      >
+                        {showInlinePassword ? <EyeOff size={18} /> : <Eye size={18} />}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {inlineError && <p role="alert" style={{ color: '#b42318', fontSize: '13px' }}>{inlineError}</p>}
+                <div>
+                  <button
+                    type="button"
+                    disabled={inlineLoading}
+                    onClick={() => void handleInlineLogin()}
+                    style={{ background: 'var(--coal)', color: '#fff', padding: '10px 18px', borderRadius: '8px', fontWeight: 600, fontSize: '14px', opacity: inlineLoading ? 0.65 : 1 }}
+                  >
+                    {inlineLoading ? 'Verificando…' : 'Iniciar sesión y ver mis tiendas'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '8px', fontSize: '13px' }}>
+                  <span style={{ color: 'var(--mut)' }}>Sesión activa: <strong style={{ color: 'var(--ink)' }}>{user?.email}</strong></span>
+                  <div style={{ display: 'flex', gap: '12px' }}>
+                    <Link to="/cuenta/producto/stockia" style={{ color: 'var(--accent-d)', fontWeight: 600 }}>Ver panel completo</Link>
+                    <button type="button" onClick={() => void logout()} style={{ color: 'var(--mut)', textDecoration: 'underline', fontSize: '13px' }}>Cambiar cuenta</button>
+                  </div>
+                </div>
+
+                {loadingStores && <p style={{ fontSize: '13px', color: 'var(--mut)' }}>Cargando tus tiendas…</p>}
+                {storesError && <p role="alert" style={{ fontSize: '13px', color: '#b42318' }}>{storesError}</p>}
+                {!loadingStores && !storesError && existingStores.length === 0 && (
+                  <p style={{ fontSize: '13px', color: 'var(--mut)' }}>Aún no tienes tiendas MiTienda registradas con esta cuenta. La que crees abajo quedará ligada a tu correo.</p>
+                )}
+                {!loadingStores && existingStores.length > 0 && (
+                  <ul style={{ display: 'grid', gap: '8px', margin: 0, padding: 0 }}>
+                    {existingStores.map((store) => (
+                      <li key={store.subscriptionId} style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '8px', padding: '10px 12px', borderRadius: '8px', background: '#fff', border: '1px solid var(--line)', fontSize: '13px' }}>
+                        <div>
+                          <strong style={{ display: 'block', color: 'var(--ink)' }}>{store.name}</strong>
+                          <span style={{ color: 'var(--mut)' }}>
+                            Plan {planLabels[store.plan] ?? store.plan} · vence {new Date(store.expiresAt).toLocaleDateString('es-MX')}
+                          </span>
+                        </div>
+                        <span style={{ padding: '3px 10px', borderRadius: '999px', fontSize: '12px', fontWeight: 600, background: 'rgba(14,159,110,0.12)', color: 'var(--ok)' }}>
+                          {storeStatusLabel(store)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* FORMULARIO DE CONTRATACIÓN / ACTIVACIÓN */}
+      <form onSubmit={submitForm} style={{ display: 'flex', flexDirection: 'column', gap: '28px' }}>
+        {/* CÓDIGO PROMOCIONAL */}
+        <section style={{ border: '1px solid var(--line)', borderRadius: '12px', padding: '16px', background: 'rgba(255,255,255,0.45)' }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '10px', fontWeight: 600, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={hasPromoCode}
+              onChange={(event) => {
+                const checked = event.currentTarget.checked;
+                setHasPromoCode(checked);
+                setPromoCode('');
+                setPromoPreview(null);
+                setPromoError('');
+                setFormError('');
+                setActivationSuccess(null);
+              }}
+            />
+            Tengo un código promocional
+          </label>
+
+          {hasPromoCode && (
+            <div style={{ marginTop: '14px' }}>
+              <label htmlFor="promo-code" style={labelStyle}>Código promocional</label>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <input
+                  id="promo-code"
+                  type="text"
+                  autoComplete="one-time-code"
+                  required
+                  maxLength={40}
+                  value={promoCode}
+                  onChange={(event) => {
+                    setPromoCode(event.currentTarget.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''));
+                    setPromoPreview(null);
+                    setPromoError('');
+                    setFormError('');
+                  }}
+                  style={{ ...inputStyle, flex: '1 1 200px', fontFamily: 'monospace', fontWeight: 700 }}
+                  placeholder="EJ: PROMO15DIAS"
+                />
+                <button
+                  type="button"
+                  disabled={validatingPromo || !promoCode.trim()}
+                  onClick={() => void handleValidatePromo()}
+                  style={{ background: 'var(--coal)', color: '#fff', padding: '12px 18px', borderRadius: '8px', fontWeight: 600, fontSize: '14px', opacity: validatingPromo || !promoCode.trim() ? 0.6 : 1 }}
+                >
+                  {validatingPromo ? 'Validando…' : 'Validar código'}
+                </button>
+              </div>
+              {promoError && <p role="alert" style={{ marginTop: '8px', color: '#b42318', fontSize: '13px' }}>{promoError}</p>}
+              {promoPreview && (
+                <p role="status" style={{ marginTop: '10px', padding: '10px 12px', borderRadius: '8px', background: 'rgba(11,122,80,0.1)', color: 'var(--ok)', fontSize: '13px', fontWeight: 600 }}>
+                  Código válido: +{promoPreview.promoDays} {promoPreview.promoDays === 1 ? 'día' : 'días'} gratis sin pago inicial
+                  {promoPreview.planCode ? ` · Aplica para paquete ${planLabels[promoPreview.planCode] ?? promoPreview.planCode}` : ' · Aplica para cualquier paquete'}.
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+
+        {!hasPromoCode && (
+          <section>
+            <h3 style={sectionHeadingStyle}>Duración y precio</h3>
+            <fieldset style={{ border: 0, padding: 0 }}>
+              <legend style={{ ...labelStyle, marginBottom: '12px' }}>Elige el periodo que quieres contratar</legend>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: '8px' }}>
+                {mesesDisponibles.map((duration) => {
+                  const optionQuote = getStockiaQuote(plan, duration);
+                  return (
+                    <label key={duration} style={{ border: months === duration ? '2px solid var(--pc)' : '1px solid var(--line)', background: months === duration ? 'rgba(var(--prgb), 0.05)' : '#fff', borderRadius: '8px', padding: '12px 8px', textAlign: 'center', cursor: paymentMethod === 'tarjeta' && duration !== 1 ? 'not-allowed' : 'pointer', opacity: paymentMethod === 'tarjeta' && duration !== 1 ? 0.55 : 1 }}>
+                      <input
+                        type="radio"
+                        name="duration"
+                        value={duration}
+                        checked={months === duration}
+                        disabled={paymentMethod === 'tarjeta' && duration !== 1}
+                        onChange={() => setMonths(duration)}
+                      />
+                      <span style={{ display: 'block', fontWeight: 600 }}>{duration} {duration === 1 ? 'mes' : 'meses'}</span>
+                      <span style={{ display: 'block', fontSize: '13px' }}>{money(optionQuote.total)}</span>
+                      {optionQuote.discount > 0 && (
+                        <span style={{ display: 'block', fontSize: '12px', color: 'var(--ok)' }}>Ahorras {money(optionQuote.discount)}</span>
+                      )}
+                    </label>
+                  );
+                })}
+              </div>
+            </fieldset>
+          </section>
+        )}
+
+        <section>
+          <h3 style={sectionHeadingStyle}>Datos de la cuenta y del comercio</h3>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px' }}>
+            <div>
+              <label htmlFor="subscription-email" style={labelStyle}>Correo electrónico</label>
+              <input id="subscription-email" type="email" name="email" autoComplete="email" required maxLength={254} value={form.email} onChange={updateField} readOnly={loggedIn} style={{ ...inputStyle, opacity: loggedIn ? 0.75 : 1 }} placeholder="tu@correo.com" />
+            </div>
+            {!loggedIn && (
+              <div>
+                <label htmlFor="subscription-email-confirmation" style={labelStyle}>Confirmar correo electrónico</label>
+                <input id="subscription-email-confirmation" type="email" name="emailConfirmation" autoComplete="email" required maxLength={254} value={form.emailConfirmation} onChange={updateField} style={inputStyle} placeholder="Repite tu correo" />
+              </div>
+            )}
+            <div>
+              <label htmlFor="subscription-username" style={labelStyle}>Nombre de usuario / dueño</label>
+              <input id="subscription-username" type="text" name="username" autoComplete="name" required minLength={2} maxLength={80} value={form.username} onChange={updateField} style={inputStyle} placeholder="Nombre del dueño" />
+            </div>
+            <div>
+              <label htmlFor="subscription-store-name" style={labelStyle}>Nombre del comercio</label>
+              <input id="subscription-store-name" type="text" name="storeName" required minLength={2} maxLength={120} value={form.storeName} onChange={updateField} style={inputStyle} placeholder="Ej. Abarrotes La Esperanza" />
+            </div>
+            <div>
+              <label htmlFor="subscription-pin" style={labelStyle}>PIN del dueño (2 letras y 4 números)</label>
+              <p id="subscription-pin-help" style={{ marginBottom: '8px', color: 'var(--mut)', fontSize: '13px' }}>
+                PIN rápido para operar como dueño dentro de MiTienda.
+              </p>
+              <div style={{ position: 'relative' }}>
+                <input id="subscription-pin" type={showPin ? 'text' : 'password'} name="pin" autoComplete="off" required minLength={6} maxLength={6} pattern="[A-Za-z]{2}[0-9]{4}" title="Escribe 2 letras seguidas de 4 números, por ejemplo AB1234" aria-describedby="subscription-pin-help" value={form.pin} onChange={updateField} style={secretFieldStyle} placeholder="AB1234" />
+                <button type="button" onClick={() => setShowPin((v) => !v)} aria-label={showPin ? 'Ocultar PIN' : 'Mostrar PIN'} style={visibilityButtonStyle}>
+                  {showPin ? <EyeOff size={18} /> : <Eye size={18} />}
+                </button>
+              </div>
+            </div>
+
+            {needsPasswordField && (
+              <div>
+                <label htmlFor="subscription-password" style={labelStyle}>
+                  {loggedIn ? 'Contraseña de tu cuenta (para vincular MiTienda)' : 'Contraseña'}
+                </label>
+                {!loggedIn && (
+                  <p id="subscription-password-help" style={{ marginBottom: '8px', color: 'var(--mut)', fontSize: '13px' }}>
+                    Mínimo 8 caracteres, una mayúscula y un carácter especial.
+                  </p>
+                )}
+                <div style={{ position: 'relative' }}>
+                  <input id="subscription-password" type={showPassword ? 'text' : 'password'} name="password" autoComplete={loggedIn ? 'current-password' : 'new-password'} required minLength={8} maxLength={128} value={form.password} onChange={updateField} style={secretFieldStyle} placeholder="Mínimo 8 caracteres" />
+                  <button type="button" onClick={() => setShowPassword((v) => !v)} aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'} style={visibilityButtonStyle}>
+                    {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!loggedIn && (
+              <div>
+                <label htmlFor="subscription-password-confirmation" style={labelStyle}>Confirmar contraseña</label>
+                <div style={{ position: 'relative' }}>
+                  <input id="subscription-password-confirmation" type={showPasswordConfirmation ? 'text' : 'password'} name="passwordConfirmation" autoComplete="new-password" required minLength={8} maxLength={128} value={form.passwordConfirmation} onChange={updateField} style={secretFieldStyle} placeholder="Repite tu contraseña" />
+                  <button type="button" onClick={() => setShowPasswordConfirmation((v) => !v)} aria-label={showPasswordConfirmation ? 'Ocultar confirmación' : 'Mostrar confirmación'} style={visibilityButtonStyle}>
+                    {showPasswordConfirmation ? <EyeOff size={18} /> : <Eye size={18} />}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {!hasPromoCode && (
+          <section>
+            <h3 style={sectionHeadingStyle}>Forma de pago</h3>
+            <fieldset style={{ border: 0, padding: 0, display: 'grid', gap: '12px' }}>
+              <legend style={{ ...labelStyle, marginBottom: '12px' }}>Selecciona cómo pagarás</legend>
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', border: paymentMethod === 'domiciliado' ? '2px solid var(--pc)' : '1px solid var(--line)', borderRadius: '10px', padding: '14px', cursor: 'pointer', background: '#fff' }}>
+                <input type="radio" name="paymentMethod" value="domiciliado" checked={paymentMethod === 'domiciliado'} onChange={() => setPaymentMethod('domiciliado')} />
+                <span><strong>Pago domiciliado</strong><span style={{ display: 'block', color: 'var(--mut)', fontSize: '13px' }}>Cargo automático cada {months} {months === 1 ? 'mes' : 'meses'}.</span></span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', border: paymentMethod === 'oxxo' ? '2px solid var(--pc)' : '1px solid var(--line)', borderRadius: '10px', padding: '14px', cursor: 'pointer', background: '#fff' }}>
+                <input type="radio" name="paymentMethod" value="oxxo" checked={paymentMethod === 'oxxo'} onChange={() => setPaymentMethod('oxxo')} />
+                <span><strong>Pago único en OXXO</strong><span style={{ display: 'block', color: 'var(--mut)', fontSize: '13px' }}>Pagas este periodo con una ficha; sin renovación automática.</span></span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', border: paymentMethod === 'tarjeta' ? '2px solid var(--pc)' : '1px solid var(--line)', borderRadius: '10px', padding: '14px', cursor: 'pointer', background: '#fff' }}>
+                <input type="radio" name="paymentMethod" value="tarjeta" checked={paymentMethod === 'tarjeta'} onChange={() => { setPaymentMethod('tarjeta'); setMonths(1); }} />
+                <span><strong>Tarjeta · un solo mes</strong><span style={{ display: 'block', color: 'var(--mut)', fontSize: '13px' }}>Pago único por un mes, sin renovación automática.</span></span>
+              </label>
+            </fieldset>
+          </section>
+        )}
+
+        <section aria-label="Resumen de la contratación" style={{ border: '1px solid var(--line)', borderRadius: '12px', padding: '18px', background: 'rgba(255,255,255,0.55)' }}>
+          <h3 style={{ ...sectionHeadingStyle, marginBottom: '12px' }}>Resumen</h3>
+          <div style={{ display: 'grid', gap: '6px', fontSize: '14px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '16px' }}>
+              <span>
+                Plan {plan.name} · {hasPromoCode
+                  ? (promoPreview ? `Prueba promocional (${promoPreview.promoDays} días)` : 'Prueba promocional')
+                  : `${months} ${months === 1 ? 'mes' : 'meses'}`}
+              </span>
+              <span>{hasPromoCode ? money(0) : money(quote.subtotal)}</span>
+            </div>
+            {!hasPromoCode && quote.discount > 0 && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--ok)' }}>
+                <span>Descuento del paquete</span>
+                <span>-{money(quote.discount)}</span>
+              </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid var(--line)', paddingTop: '10px', marginTop: '4px', fontWeight: 700, fontSize: '18px' }}>
+              <span>{hasPromoCode ? 'Pago inicial' : 'Total a pagar'}</span>
+              <span>{hasPromoCode ? money(0) : money(quote.total)}</span>
+            </div>
+            <span style={{ color: 'var(--mut)', fontSize: '13px' }}>
+              {hasPromoCode
+                ? 'Al vencer el periodo promocional, MiTienda te redirigirá aquí para iniciar sesión y contratar tu renovación.'
+                : paymentMethod === 'domiciliado'
+                  ? `Renovación domiciliada cada ${months} ${months === 1 ? 'mes' : 'meses'}`
+                  : paymentMethod === 'oxxo' ? 'Pago único en OXXO' : 'Pago único con tarjeta · un mes'}
+            </span>
+          </div>
+        </section>
+
+        {formError && <p role="alert" style={{ color: '#b42318', fontSize: '14px' }}>{formError}</p>}
+
+        {activationSuccess && (
+          <div role="status" style={{ borderRadius: '12px', padding: '16px', background: 'rgba(11,122,80,0.12)', color: 'var(--ok)', fontSize: '14px' }}>
+            <strong>¡Tu tienda quedó activada!</strong> Tienes {activationSuccess.days} días de acceso gratuito (vence el {new Date(activationSuccess.expiresAt).toLocaleDateString('es-MX')}).
+            <div style={{ marginTop: '10px' }}>
+              <Link to="/cuenta/producto/stockia" style={{ fontWeight: 700, textDecoration: 'underline' }}>
+                Ir a ver mis tiendas →
+              </Link>
+            </div>
+          </div>
+        )}
+
+        <button
+          type="submit"
+          disabled={isRegistering}
+          style={{ width: '100%', background: 'var(--coal)', color: '#fff', padding: '14px', borderRadius: '8px', fontWeight: 600, fontSize: '16px', opacity: isRegistering ? 0.65 : 1 }}
+        >
+          {isRegistering
+            ? 'Activando tienda…'
+            : hasPromoCode
+              ? 'Activar tienda con código promocional'
+              : 'Validar datos y continuar'}
+        </button>
+      </form>
+    </div>
+  );
+}
 </file>
 
 <file path="src/views/Home.tsx">
@@ -10390,36 +11777,6 @@ export const ProductDetail = () => {
 };
 </file>
 
-<file path=".gitignore">
-Docs
-# Logs
-logs
-*.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-lerna-debug.log*
-supabase
-
-node_modules
-dist
-dist-ssr
-*.local
-
-# Editor directories and files
-.vscode/*
-!.vscode/extensions.json
-.idea
-.DS_Store
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
-*.sw?
-.env
-</file>
-
 <file path="src/views/Account.tsx">
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
@@ -10657,6 +12014,34 @@ export const Account = () => {
     </div>
   );
 };
+</file>
+
+<file path=".gitignore">
+Docs
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+.env
 </file>
 
 </files>
