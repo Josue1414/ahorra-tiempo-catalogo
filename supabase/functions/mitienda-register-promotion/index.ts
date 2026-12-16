@@ -1,4 +1,5 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
+import { sendMitiendaActivationEmail } from '../_shared/emailConfig.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -308,12 +309,22 @@ Deno.serve(async (request) => {
       .update({ estado: 'ACTIVADO', tienda_remota_id: provisioned.tienda_id })
       .eq('id', reserved.uso_id);
 
+    const emailSent = await sendMitiendaActivationEmail({
+      toEmail: customerEmail,
+      toName: fullName,
+      storeName,
+      planCode: reserved.plan_efectivo,
+      promoDays: reserved.dias_prueba,
+      expiresAt: provisioned.fecha_vencimiento,
+    });
+
     return jsonResponse(200, {
       status: 'trial_active',
       storeId: provisioned.tienda_id,
       planCode: reserved.plan_efectivo,
       promoDays: reserved.dias_prueba,
       expiresAt: provisioned.fecha_vencimiento,
+      emailSent,
     });
   } catch (error) {
     await cleanupOnFailure();

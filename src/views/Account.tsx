@@ -1,10 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { RefreshCw } from 'lucide-react';
 import { useAppContext } from '../context/AppContext';
 import { Badge, Button } from '../components/UI';
+import { MitiendaStoreCard } from '../components/MitiendaStoreCard';
 import { loadMitiendaDashboard, type MitiendaDashboardResponse } from '../lib/mitiendaDashboard';
 import { ic } from '../utils/icons';
-import { useReveal } from '../hooks/useReveal';
 
 const formatDate = (value: string | null) => {
   if (!value) return 'Sin fecha';
@@ -20,7 +21,6 @@ export const Account = () => {
   const [dashboard, setDashboard] = useState<MitiendaDashboardResponse | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
-  useReveal();
 
   useLayoutEffect(() => {
     window.scrollTo(0, 0);
@@ -32,40 +32,67 @@ export const Account = () => {
     }
   }, [authReady, loggedIn, navigate]);
 
-  useEffect(() => {
-    if (!authReady || !loggedIn) return;
-    let active = true;
+  const fetchDashboard = useCallback(async () => {
     setIsLoading(true);
     setLoadError('');
+    try {
+      const data = await loadMitiendaDashboard();
+      setDashboard(data);
+    } catch (error) {
+      setLoadError(error instanceof Error ? error.message : 'No se pudieron cargar las métricas de MiTienda.');
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
 
-    void loadMitiendaDashboard()
-      .then(data => {
-        if (active) setDashboard(data);
-      })
-      .catch(error => {
-        if (!active) return;
-        setLoadError(error instanceof Error ? error.message : 'No se pudieron cargar las métricas de MiTienda.');
-      })
-      .finally(() => {
-        if (active) setIsLoading(false);
-      });
+  useEffect(() => {
+    if (!authReady || !loggedIn) return;
+    void fetchDashboard();
+  }, [authReady, loggedIn, fetchDashboard]);
 
-    return () => {
-      active = false;
-    };
-  }, [authReady, loggedIn]);
-
+  const stores = dashboard?.stores ?? [];
   const activeTeamCount = useMemo(
-    () => dashboard?.stores.reduce((total, store) => total + store.activeTeamCount, 0) ?? 0,
-    [dashboard]
+    () => stores.reduce((total, store) => total + store.activeTeamCount, 0),
+    [stores]
   );
+  const deviceSummary = useMemo(() => {
+    const connected = stores.reduce((total, store) => total + store.deviceCount, 0);
+    const maxTotal = stores.reduce((total, store) => total + (store.maxDevices ?? 0), 0);
+    return maxTotal > 0 ? `${connected} / ${maxTotal}` : String(connected);
+  }, [stores]);
   const nextExpiration = useMemo(() => {
     const now = Date.now();
-    return dashboard?.stores
+    return stores
       .map(store => store.expiresAt)
       .filter(expiration => new Date(expiration).getTime() >= now)
       .sort((left, right) => new Date(left).getTime() - new Date(right).getTime())[0] ?? null;
-  }, [dashboard]);
+  }, [stores]);
+
+  const handlePinUpdated = (storeId: string, newPin: string) => {
+    setDashboard(prev => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        stores: prev.stores.map(store =>
+          store.storeId === storeId ? { ...store, ownerPin: newPin } : store
+        )
+      };
+    });
+  };
+
+  const handleDeviceUnlinked = (storeId: string, deviceId: string) => {
+    setDashboard(prev => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        stores: prev.stores.map(store => {
+          if (store.storeId !== storeId) return store;
+          const nextDevices = store.devices.filter(device => device.id !== deviceId);
+          return { ...store, devices: nextDevices, deviceCount: nextDevices.length };
+        })
+      };
+    });
+  };
 
   if (!authReady || !loggedIn || !user) return null;
 
@@ -79,7 +106,8 @@ export const Account = () => {
   };
 
   const metrics = [
-    { icon: 'box', label: 'Tiendas MiTienda', value: isLoading ? '…' : String(dashboard?.stores.length ?? 0) },
+    { icon: 'box', label: 'Tiendas', value: isLoading ? '…' : String(stores.length) },
+    { icon: 'smartphone', label: 'Dispositivos conectados', value: isLoading ? '…' : deviceSummary },
     { icon: 'users', label: 'Usuarios activos', value: isLoading ? '…' : String(activeTeamCount) },
     { icon: 'calendar', label: 'Próximo vencimiento', value: isLoading ? '…' : formatDate(nextExpiration) }
   ] as const;
@@ -101,7 +129,12 @@ export const Account = () => {
             </div>
           </div>
         </div>
-        <Button variant="glass" onClick={handleLogout}>{ic('logout', 16)} Cerrar sesión</Button>
+        <div className="flex flex-wrap items-center gap-3">
+          <Button variant="glass" onClick={() => void fetchDashboard()} disabled={isLoading}>
+            <RefreshCw size={15} className={isLoading ? 'animate-spin' : ''} /> Actualizar
+          </Button>
+          <Button variant="glass" onClick={handleLogout}>{ic('logout', 16)} Cerrar sesión</Button>
+        </div>
       </div>
 
       {user.plan === 'Activación pendiente' && (
@@ -116,90 +149,73 @@ export const Account = () => {
         </div>
       )}
 
-      <div className="mb-10 grid grid-cols-1 gap-5 sm:grid-cols-3">
+      <div className="mb-8 grid grid-cols-2 gap-4 lg:grid-cols-4">
         {metrics.map(metric => (
-          <div key={metric.label} className="glass reveal flex items-center gap-4 rounded-2xl p-5">
-            <span style={{ color: 'var(--accent)' }}>{ic(metric.icon, 24)}</span>
-            <div>
-              <div className="text-sm text-[var(--mut)]">{metric.label}</div>
-              <div className="font-semibold">{metric.value}</div>
+          <div key={metric.label} className="glass flex items-center gap-3.5 rounded-2xl p-4 sm:p-5">
+            <span className="text-[var(--accent)]">{ic(metric.icon, 22)}</span>
+            <div className="min-w-0">
+              <div className="truncate text-xs text-[var(--mut)] sm:text-sm">{metric.label}</div>
+              <div className="text-lg font-semibold text-[var(--ink)] sm:text-xl">{metric.value}</div>
             </div>
           </div>
         ))}
       </div>
 
-      <section className="glass reveal rounded-2xl p-6 sm:p-8">
-        <div className="mb-5 flex flex-wrap items-center justify-between gap-5">
-          <div className="flex items-center gap-4">
-            <Badge text="MiTienda" color="#0e9f6e" />
+      <section className="glass rounded-3xl p-5 sm:p-8">
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-[var(--line)] pb-6">
+          <div className="flex items-center gap-3.5">
+            <Badge text="POS" color="#0e9f6e" />
             <div>
-              <h2 className="text-2xl">Punto de Venta e Inventario</h2>
-              <p className="text-sm text-[var(--mut)]">Suscripciones y tiendas vinculadas a tu cuenta.</p>
+              <h2 className="text-2xl">MiTienda · Punto de Venta</h2>
+              <p className="text-sm text-[var(--mut)]">
+                Consulta tus PINs de dueño, administra tus dispositivos conectados y revisa tus sucursales.
+              </p>
             </div>
           </div>
-          <div className="flex flex-col items-start gap-2 sm:items-end">
+          <div className="flex flex-wrap items-center gap-3">
+            <Button variant="glass" to="/producto/stockia">+ Nueva tienda</Button>
             <a
               href="https://mitienda.ahorratiempo.com.mx"
+              target="_blank"
+              rel="noreferrer"
               aria-label="Ir a MiTienda en mitienda.ahorratiempo.com.mx"
-              className="transition hover:brightness-110"
+              className="inline-flex items-center gap-3 rounded-2xl px-5 py-3 text-white shadow-md transition hover:brightness-110"
               style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 16,
-                padding: '12px 20px',
-                borderRadius: 16,
                 background: 'var(--ok)',
-                color: '#fff',
-                boxShadow: '0 8px 18px rgba(11,122,80,.22)',
                 textDecoration: 'none'
               }}
             >
               <span>
-                <span style={{ display: 'block', fontSize: 16, fontWeight: 700, lineHeight: 1.3 }}>Ir a MiTienda</span>
-                <span style={{ display: 'block', marginTop: 2, color: 'rgba(255,255,255,.85)', fontSize: 13, lineHeight: 1.3 }}>
-                  mitienda.ahorratiempo.com.mx
-                </span>
+                <span className="block text-sm font-bold leading-tight">Abrir MiTienda</span>
+                <span className="block text-xs text-white/85">mitienda.ahorratiempo.com.mx</span>
               </span>
-              {ic('arrowR', 20)}
+              {ic('arrowR', 18)}
             </a>
-            {!isLoading && dashboard?.stores.length ? (
-              <span className="rounded-full bg-emerald-100 px-3 py-1 text-sm font-semibold text-emerald-900">
-                {dashboard.stores.length} {dashboard.stores.length === 1 ? 'tienda' : 'tiendas'}
-              </span>
-            ) : null}
           </div>
         </div>
 
-        {isLoading && <p role="status" className="py-5 text-sm text-[var(--mut)]">Cargando tus métricas…</p>}
-        {loadError && <p role="alert" className="rounded-lg bg-red-50 p-4 text-sm text-red-800">{loadError}</p>}
-        {!isLoading && !loadError && !dashboard?.stores.length && (
-          <div className="rounded-xl border border-[var(--line)] bg-white/50 p-5">
+        {isLoading && <p role="status" className="py-6 text-sm text-[var(--mut)]">Cargando tus tiendas, PINs y dispositivos…</p>}
+        {loadError && <p role="alert" className="rounded-xl bg-red-50 p-4 text-sm text-red-800">{loadError}</p>}
+        {!isLoading && !loadError && stores.length === 0 && (
+          <div className="rounded-2xl border border-[var(--line)] bg-white/50 p-6">
             <p className="mb-4 text-sm text-[var(--mut)]">Aún no hay tiendas MiTienda vinculadas a esta cuenta.</p>
             <Button variant="dark" to="/producto/stockia">Conocer MiTienda</Button>
           </div>
         )}
 
-        {!isLoading && !loadError && Boolean(dashboard?.stores.length) && (
-          <div className="grid gap-4 sm:grid-cols-3">
-            <div className="rounded-xl bg-white/60 p-4">
-              <div className="text-sm text-[var(--mut)]">Tiendas registradas</div>
-              <div className="mt-1 text-xl font-semibold">{dashboard?.stores.length}</div>
-            </div>
-            <div className="rounded-xl bg-white/60 p-4">
-              <div className="text-sm text-[var(--mut)]">Usuarios trabajadores activos</div>
-              <div className="mt-1 text-xl font-semibold">{activeTeamCount}</div>
-            </div>
-            <div className="rounded-xl bg-white/60 p-4">
-              <div className="text-sm text-[var(--mut)]">Próximo vencimiento</div>
-              <div className="mt-1 text-xl font-semibold">{formatDate(nextExpiration)}</div>
-            </div>
+        {!isLoading && !loadError && stores.length > 0 && (
+          <div className="grid gap-5">
+            {stores.map((store, index) => (
+              <MitiendaStoreCard
+                key={store.subscriptionId}
+                store={store}
+                defaultOpenSection={index === 0 ? 'devices' : null}
+                onPinUpdated={handlePinUpdated}
+                onDeviceUnlinked={handleDeviceUnlinked}
+              />
+            ))}
           </div>
         )}
-
-        <div className="mt-6 flex flex-wrap gap-3">
-          <Button variant="dark" to="/cuenta/producto/stockia">Ir a producto →</Button>
-          <Button variant="glass" to="/producto/stockia">Descripción de producto</Button>
-        </div>
       </section>
 
       <section className="mt-12">

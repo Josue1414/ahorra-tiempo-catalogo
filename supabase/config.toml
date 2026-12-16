@@ -1,0 +1,5 @@
+[functions.mitienda-dashboard]
+verify_jwt = false
+
+[functions.mitienda-register-promotion]
+verify_jwt = false

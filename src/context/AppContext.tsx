@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { supabase } from '../lib/supabase';
+import { syncAccountPassword } from '../lib/mitiendaDashboard';
 
 type ToastType = 'success' | 'warn' | 'info';
 interface ToastInfo { id: number; msg: string; type: ToastType; }
@@ -36,6 +37,7 @@ export interface RegistrationResult {
   planCode: string;
   promoDays: number;
   expiresAt: string;
+  emailSent?: boolean;
 }
 
 interface AppContextType {
@@ -44,7 +46,11 @@ interface AppContextType {
   removeToast: (id: number) => void;
   authReady: boolean;
   loggedIn: boolean;
+  isRecoveryMode: boolean;
+  clearRecoveryMode: () => void;
   login: (email: string, password: string) => Promise<void>;
+  requestPasswordReset: (email: string) => Promise<void>;
+  completePasswordReset: (newPassword: string) => Promise<{ syncedProducts: string[]; syncWarning?: string }>;
   previewPromoCode: (promoCode: string, product?: string) => Promise<PromoPreviewResult>;
   registerWithPromotion: (registration: PromotionalRegistration) => Promise<RegistrationResult>;
   logout: () => Promise<void>;
@@ -76,6 +82,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastInfo[]>([]);
   const [session, setSession] = useState<Session | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [isRecoveryMode, setIsRecoveryMode] = useState(() =>
+    typeof window !== 'undefined' && window.location.hash.includes('type=recovery')
+  );
 
   const removeToast = (id: number) => {
     setToasts(previous => previous.filter(toast => toast.id !== id));
@@ -89,8 +98,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let active = true;
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, nextSession) => {
       if (!active) return;
+      if (event === 'PASSWORD_RECOVERY') setIsRecoveryMode(true);
+      if (event === 'SIGNED_OUT') setIsRecoveryMode(false);
       setSession(nextSession);
       setAuthReady(true);
     });
@@ -123,6 +134,42 @@ export function AppProvider({ children }: { children: ReactNode }) {
     });
     if (error) throw new Error(getAuthErrorMessage(error.message));
     addToast('Sesión iniciada correctamente', 'success');
+  };
+
+  const clearRecoveryMode = () => setIsRecoveryMode(false);
+
+  const requestPasswordReset = async (email: string) => {
+    const normalized = email.trim().toLowerCase();
+    const { error } = await supabase.auth.resetPasswordForEmail(normalized, {
+      redirectTo: `${window.location.origin}/`
+    });
+    if (error) throw new Error(getAuthErrorMessage(error.message));
+  };
+
+  const completePasswordReset = async (newPassword: string) => {
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) throw new Error(getAuthErrorMessage(error.message));
+
+    let syncedProducts: string[] = [];
+    let syncWarning: string | undefined;
+
+    try {
+      const sync = await syncAccountPassword(newPassword);
+      syncedProducts = sync.syncedProducts;
+    } catch (syncError) {
+      syncWarning = syncError instanceof Error
+        ? syncError.message
+        : 'Se actualizó tu clave en Ahorra Tiempo, pero no se pudo sincronizar con MiTienda.';
+    }
+
+    setIsRecoveryMode(false);
+    addToast(
+      syncedProducts.length > 0
+        ? 'Contraseña actualizada y sincronizada con MiTienda.'
+        : 'Contraseña actualizada correctamente.',
+      syncWarning ? 'warn' : 'success'
+    );
+    return { syncedProducts, syncWarning };
   };
 
   const previewPromoCode = async (promoCode: string, product = 'STOCKIA'): Promise<PromoPreviewResult> => {
@@ -169,7 +216,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const { error: refreshError } = await supabase.auth.refreshSession();
       if (refreshError) console.error('No se pudo actualizar la sesion despues de activar MiTienda:', refreshError);
     }
-    addToast(`MiTienda activada con ${data.promoDays} días de prueba.`, 'success');
+    addToast(
+      data.emailSent === false
+        ? 'MiTienda se activó, pero no se pudo enviar el correo de bienvenida.'
+        : `MiTienda activada con ${data.promoDays} días de prueba.`,
+      data.emailSent === false ? 'warn' : 'success'
+    );
     return data;
   };
 
@@ -207,7 +259,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toasts, addToast, removeToast,
       authReady,
       loggedIn: Boolean(session),
-      login, previewPromoCode, registerWithPromotion, logout,
+      isRecoveryMode, clearRecoveryMode,
+      login, requestPasswordReset, completePasswordReset,
+      previewPromoCode, registerWithPromotion, logout,
       user
     }}>
       {children}
